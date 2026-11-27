@@ -162,6 +162,15 @@ const DEFAULT_SOP_QUESTIONS = {
   ]
 };
 
+// Helper: Mendapatkan tanggal lokal (WIB / sesuai zona waktu perangkat) dalam format YYYY-MM-DD
+// Menghindari bug pergeseran tanggal pada dini hari (00:00 - 07:00 WIB) akibat UTC
+const getLocalYYYYMMDD = (dateObj = new Date()) => {
+  const year = dateObj.getFullYear();
+  const month = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const day = String(dateObj.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(false);
@@ -169,6 +178,7 @@ export default function App() {
   const [currentMasterPin, setCurrentMasterPin] = useState('1234');
   const [showPinModal, setShowPinModal] = useState(false);
   const [adminPinInput, setAdminPinInput] = useState('');
+  const [confirmDialog, setConfirmDialog] = useState(null); // Pengganti window.confirm
   
   const [selectedEditorTab, setSelectedEditorTab] = useState('opening_lobi');
   const [editingQuestionId, setEditingQuestionId] = useState(null);
@@ -181,7 +191,7 @@ export default function App() {
   const [formCategories, setFormCategories] = useState(DEFAULT_FORM_CATEGORIES);
   
   const [headers, setHeaders] = useState({
-    tanggal: new Date().toISOString().split('T')[0],
+    tanggal: getLocalYYYYMMDD(),
     diisiOleh: '',
     diperiksaOleh: ''
   });
@@ -199,13 +209,24 @@ export default function App() {
   const [selectedReport, setSelectedReport] = useState(null);
   const [previewImage, setPreviewImage] = useState(null);
   const [toastMessage, setToastMessage] = useState('');
+  const [toastType, setToastType] = useState('success'); // 'success' | 'error'
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
-  const [historyTab, setHistoryTab] = useState('foh'); // Tab arsip: 'foh' atau 'boh'
+  const [historyTab, setHistoryTab] = useState('foh');
+  const [isMasterLoaded, setIsMasterLoaded] = useState(false);
+  const [selectedRestoreDate, setSelectedRestoreDate] = useState('');
 
-  const showToast = (msg) => {
+  const showToast = (msg, type = 'success') => {
+    setToastType(type);
     setToastMessage(String(msg));
-    setTimeout(() => setToastMessage(''), 3000);
+    setTimeout(() => setToastMessage(''), 3500);
+  };
+
+  // Helper: Membuka form checklist & mereset jawaban form sebelumnya agar tidak tercampur
+  const handleOpenChecklistForm = (formKey) => {
+    setChecklistData({});
+    setHeaders(prev => ({ ...prev, tanggal: getLocalYYYYMMDD() }));
+    setActiveTab(formKey);
   };
 
   useEffect(() => {
@@ -225,10 +246,17 @@ export default function App() {
       setIsSyncingCloud(false);
     });
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getLocalYYYYMMDD();
     const unsubAttendance = onSnapshot(doc(db, "wss_system_master", `attendance_${todayStr}`), (docSnap) => {
       if (docSnap.exists()) {
-        setAttendance(docSnap.data());
+        const data = docSnap.data();
+        setAttendance({
+          hadirCount: data.hadirCount || '',
+          sakitList: Array.isArray(data.sakitList) && data.sakitList.length > 0 ? data.sakitList : [''],
+          izinList: Array.isArray(data.izinList) && data.izinList.length > 0 ? data.izinList : [''],
+          alphaList: Array.isArray(data.alphaList) && data.alphaList.length > 0 ? data.alphaList : [''],
+          isSubmitted: Boolean(data.isSubmitted)
+        });
       }
     }, (error) => {
       console.error("Error listening attendance:", error);
@@ -237,18 +265,41 @@ export default function App() {
     const unsubMaster = onSnapshot(doc(db, "wss_system_master", "config"), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
-        if (data.questions) setQuestions(data.questions);
-        if (data.formCategories) setFormCategories(data.formCategories);
+        if (data.questions) {
+          setQuestions(data.questions);
+          localStorage.setItem('wss_backup_questions', JSON.stringify(data.questions));
+        }
+        if (data.formCategories) {
+          setFormCategories(data.formCategories);
+          localStorage.setItem('wss_backup_categories', JSON.stringify(data.formCategories));
+        }
         if (data.adminPin) setCurrentMasterPin(data.adminPin);
       } else {
+        // Cek apakah ada cadangan lokal sebelum membuat default baru
+        const localQ = localStorage.getItem('wss_backup_questions');
+        const localC = localStorage.getItem('wss_backup_categories');
+        const initialQ = localQ ? JSON.parse(localQ) : DEFAULT_SOP_QUESTIONS;
+        const initialC = localC ? JSON.parse(localC) : DEFAULT_FORM_CATEGORIES;
+
+        setQuestions(initialQ);
+        setFormCategories(initialC);
+
         setDoc(doc(db, "wss_system_master", "config"), {
-          questions: DEFAULT_SOP_QUESTIONS,
-          formCategories: DEFAULT_FORM_CATEGORIES,
-          adminPin: '1234'
-        }).catch(err => console.error("Init master error:", err));
+          questions: initialQ,
+          formCategories: initialC,
+          adminPin: '1234',
+          updatedAt: Date.now()
+        }, { merge: true }).catch(err => console.error("Init master error:", err));
       }
+      setIsMasterLoaded(true);
     }, (error) => {
       console.error("Error listening master config:", error);
+      // Fallback ke cadangan lokal jika koneksi cloud bermasalah
+      const localQ = localStorage.getItem('wss_backup_questions');
+      const localC = localStorage.getItem('wss_backup_categories');
+      if (localQ) setQuestions(JSON.parse(localQ));
+      if (localC) setFormCategories(JSON.parse(localC));
+      setIsMasterLoaded(true);
     });
 
     return () => {
@@ -259,15 +310,30 @@ export default function App() {
   }, []);
 
   const updateCloudMasterConfig = async (updatedQuestions, updatedCategories) => {
-    if (!db) return;
+    const qToSave = updatedQuestions || questions;
+    const cToSave = updatedCategories || formCategories;
+
+    // Simpan cadangan instan di browser (LocalStorage) agar tidak pernah hilang
+    localStorage.setItem('wss_backup_questions', JSON.stringify(qToSave));
+    localStorage.setItem('wss_backup_categories', JSON.stringify(cToSave));
+
+    if (!db) {
+      showToast("Tersimpan di penyimpanan lokal browser!");
+      return;
+    }
     try {
+      setIsSyncingCloud(true);
       await setDoc(doc(db, "wss_system_master", "config"), {
-        questions: updatedQuestions || questions,
-        formCategories: updatedCategories || formCategories,
-        adminPin: currentMasterPin
-      }, { merge: true });
+        questions: qToSave,
+        formCategories: cToSave,
+        adminPin: currentMasterPin,
+        updatedAt: Date.now()
+      });
+      setIsSyncingCloud(false);
     } catch (e) {
+      setIsSyncingCloud(false);
       console.error("Gagal update cloud master:", e);
+      showToast("Gagal sinkron ke Cloud (Periksa Rules Firebase), tersimpan lokal!", "error");
     }
   };
 
@@ -278,7 +344,7 @@ export default function App() {
       setAdminPinInput('');
       showToast("Mode Admin berhasil diaktifkan!");
     } else {
-      alert("PIN Admin Salah!");
+      showToast("PIN Admin Salah!", "error");
     }
   };
 
@@ -319,12 +385,17 @@ export default function App() {
   };
 
   const handleDeleteQuestion = (qId) => {
-    if (!window.confirm("Hapus pertanyaan ini?")) return;
-    const currentList = (questions[selectedEditorTab] || []).filter(q => q.id !== qId);
-    const updatedQuestions = { ...questions, [selectedEditorTab]: currentList };
-    setQuestions(updatedQuestions);
-    updateCloudMasterConfig(updatedQuestions, null);
-    showToast("Pertanyaan dihapus.");
+    setConfirmDialog({
+      message: "Yakin ingin menghapus pertanyaan SOP ini?",
+      onConfirm: () => {
+        const currentList = (questions[selectedEditorTab] || []).filter(q => q.id !== qId);
+        const updatedQuestions = { ...questions, [selectedEditorTab]: currentList };
+        setQuestions(updatedQuestions);
+        updateCloudMasterConfig(updatedQuestions, null);
+        showToast("Pertanyaan berhasil dihapus.");
+        setConfirmDialog(null);
+      }
+    });
   };
 
   const handleMoveQuestion = (index, direction) => {
@@ -346,7 +417,7 @@ export default function App() {
     const upperCat = newCategoryInput.trim();
     const currentCats = formCategories[selectedEditorTab] || [];
     if (currentCats.includes(upperCat)) {
-      alert("Kategori tersebut sudah ada!");
+      showToast("Kategori tersebut sudah ada!", "error");
       return;
     }
     const updatedCats = { ...formCategories, [selectedEditorTab]: [...currentCats, upperCat] };
@@ -356,23 +427,28 @@ export default function App() {
     showToast("Kategori baru berhasil ditambahkan!");
   };
 
-  const handleDeleteReportFromCloud = async (firestoreId) => {
+  const handleDeleteReportFromCloud = (firestoreId) => {
     if (!isAdminLoggedIn) return;
-    if (!window.confirm("Yakin ingin menghapus permanen laporan ini?")) return;
-
-    try {
-      if (db && firestoreId) {
-        await deleteDoc(doc(db, "wss_sop_reports", firestoreId));
-        showToast("Laporan berhasil dihapus!");
+    setConfirmDialog({
+      message: "Yakin ingin menghapus permanen laporan ini dari Cloud?",
+      onConfirm: async () => {
+        try {
+          if (db && firestoreId) {
+            await deleteDoc(doc(db, "wss_sop_reports", firestoreId));
+            showToast("Laporan berhasil dihapus!");
+          }
+        } catch (e) {
+          console.error("Gagal hapus laporan:", e);
+          showToast("Gagal menghapus laporan.", "error");
+        }
+        setConfirmDialog(null);
       }
-    } catch (e) {
-      console.error("Gagal hapus laporan:", e);
-    }
+    });
   };
 
   const handleSaveAttendance = async () => {
-    if (!attendance.hadirCount) {
-      alert("Harap isi jumlah karyawan hadir!");
+    if (!attendance.hadirCount || Number(attendance.hadirCount) <= 0) {
+      showToast("Harap isi jumlah karyawan hadir dengan benar!", "error");
       return;
     }
     const updatedAttendance = { ...attendance, isSubmitted: true, updatedAt: Date.now() };
@@ -380,15 +456,76 @@ export default function App() {
 
     try {
       if (db) {
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getLocalYYYYMMDD();
         await setDoc(doc(db, "wss_system_master", `attendance_${todayStr}`), updatedAttendance);
       }
-      showToast("Data kehadiran berhasil disimpan ke Cloud!");
+      showToast("Kehadiran karyawan berhasil disimpan ke Cloud!");
     } catch (e) {
-      console.error("Gagal simpan absensi ke cloud:", e);
-      alert("Gagal menyimpan absensi ke server cloud.");
+      console.error("Gagal simpan absen:", e);
+      showToast("Gagal menyimpan absen ke cloud.", "error");
     }
   };
+
+  // Fungsi Pemulihan Otomatis Pertanyaan dari Laporan Arsip Cloud Berdasarkan Tanggal
+  const handleRestoreQuestionsFromHistory = () => {
+    if (!historyReports || historyReports.length === 0) {
+      showToast("Belum ada riwayat laporan di Arsip Cloud untuk dipulihkan.", "error");
+      return;
+    }
+
+    const filteredPool = selectedRestoreDate
+      ? historyReports.filter(r => r.headers?.tanggal === selectedRestoreDate)
+      : historyReports;
+
+    if (filteredPool.length === 0) {
+      showToast(`Tidak ditemukan laporan pada tanggal ${selectedRestoreDate}.`, "error");
+      return;
+    }
+
+    const restoredQuestions = { ...questions };
+    const restoredCategories = { ...formCategories };
+    let restoredCount = 0;
+
+    ['opening_lobi', 'closing_lobi', 'opening_kitchen', 'closing_kitchen'].forEach((formKey) => {
+      // Cari laporan untuk masing-masing tipe form pada tanggal terpilih (atau terbaru jika 'Semua Tanggal')
+      const targetReport = filteredPool.find(r => r.formType === formKey && r.checklistData);
+      if (targetReport && targetReport.checklistData) {
+        const entries = Object.entries(targetReport.checklistData);
+        if (entries.length > 0) {
+          const extractedList = entries.map(([qId, ans], idx) => {
+            const existingItem = (restoredQuestions[formKey] || []).find(item => item.id === qId);
+            return {
+              id: qId,
+              text: ans.questionText || (existingItem ? existingItem.text : `Pertanyaan #${idx + 1}`),
+              category: ans.category || (existingItem ? existingItem.category : 'General'),
+              requirePhoto: ans.photo ? true : (existingItem ? existingItem.requirePhoto : false),
+              requireNoteOnNotOk: true,
+              isActive: true
+            };
+          });
+          restoredQuestions[formKey] = extractedList;
+          
+          const uniqueCats = [...new Set(extractedList.map(q => q.category))];
+          if (uniqueCats.length > 0) {
+            restoredCategories[formKey] = [...new Set([...(restoredCategories[formKey] || []), ...uniqueCats])];
+          }
+          restoredCount++;
+        }
+      }
+    });
+
+    if (restoredCount > 0) {
+      setQuestions(restoredQuestions);
+      setFormCategories(restoredCategories);
+      updateCloudMasterConfig(restoredQuestions, restoredCategories);
+      showToast(`Berhasil memulihkan pertanyaan dari ${restoredCount} form (${selectedRestoreDate || 'Arsip Terbaru'})!`);
+    } else {
+      showToast("Tidak ditemukan data pertanyaan khusus di dalam arsip tanggal tersebut.", "error");
+    }
+  };
+
+  // Ambil daftar tanggal unik dari riwayat laporan untuk dropdown pemulihan
+  const availableArchiveDates = [...new Set(historyReports.map(r => r.headers?.tanggal).filter(Boolean))].sort((a, b) => b.localeCompare(a));
 
   const handlePhotoCapture = (qId, e) => {
     const file = e.target.files[0];
@@ -434,30 +571,31 @@ export default function App() {
   };
 
   const handleSubmitChecklistForm = async () => {
-    if (!headers.diisiOleh.trim()) { alert("Nama Petugas / PIC wajib diisi!"); return; }
-    if (!headers.diperiksaOleh.trim()) { alert("Nama Pemeriksa wajib diisi!"); return; }
+    if (isSubmitting) return;
+    if (!headers.diisiOleh.trim()) { showToast("Nama Petugas / PIC wajib diisi!", "error"); return; }
+    if (!headers.diperiksaOleh.trim()) { showToast("Nama Pemeriksa wajib diisi!", "error"); return; }
     
     if (activeTab.includes('lobi') && !attendance.isSubmitted) {
-      alert("Untuk Form FOH, harap isi dan simpan Daftar Kehadiran Karyawan terlebih dahulu di Dashboard Utama!");
+      showToast("Untuk Form FOH, harap isi Daftar Kehadiran Karyawan terlebih dahulu di Dashboard Utama!", "error");
       return;
     }
 
-    const currentQList = questions[activeTab] || [];
+    const currentQList = (questions[activeTab] || []).filter(q => q.isActive !== false);
     for (let q of currentQList) {
       const ans = checklistData[q.id];
-      if (!ans || !ans.status) { alert(`Pertanyaan "${q.text}" belum dijawab!`); return; }
-      if (ans.status === 'Tidak' && (!ans.note || !ans.note.trim())) { alert(`Pertanyaan bernilai "Tidak" wajib mengisi Catatan!`); return; }
-      if (q.requirePhoto && !ans.photo) { alert(`Pertanyaan "${q.text}" wajib menyertakan bukti foto!`); return; }
+      if (!ans || !ans.status) { showToast(`Pertanyaan "${q.text}" belum dijawab!`, "error"); return; }
+      if (ans.status === 'Tidak' && (!ans.note || !ans.note.trim())) { showToast(`Pertanyaan bernilai "Tidak" wajib mengisi Catatan!`, "error"); return; }
+      if (q.requirePhoto && !ans.photo) { showToast(`Pertanyaan "${q.text}" wajib menyertakan bukti foto!`, "error"); return; }
     }
 
     setIsSubmitting(true);
     try {
       const formattedChecklist = {};
-      Object.entries(checklistData).forEach(([qId, ans]) => {
-        const foundQ = currentQList.find(q => q.id === qId);
-        formattedChecklist[qId] = {
-          questionText: foundQ ? foundQ.text : qId,
-          category: foundQ ? foundQ.category : 'General',
+      currentQList.forEach((q) => {
+        const ans = checklistData[q.id] || { status: 'OK', note: '', photo: '' };
+        formattedChecklist[q.id] = {
+          questionText: q.text,
+          category: q.category || 'General',
           status: ans.status,
           note: ans.note || '',
           photo: ans.photo || ''
@@ -482,7 +620,7 @@ export default function App() {
       setActiveTab('dashboard');
     } catch (e) {
       console.error("Gagal simpan laporan:", e);
-      alert("Gagal menyimpan ke server cloud.");
+      showToast("Gagal menyimpan ke server cloud.", "error");
     } finally {
       setIsSubmitting(false);
     }
@@ -498,7 +636,7 @@ export default function App() {
     }
   };
 
-  const todayDateStr = new Date().toISOString().split('T')[0];
+  const todayDateStr = getLocalYYYYMMDD();
   const todayReports = historyReports.filter(r => r.headers?.tanggal === todayDateStr);
   const totalReportsCount = historyReports.length;
   const fohCount = historyReports.filter(r => r.formType?.includes('lobi')).length;
@@ -515,7 +653,7 @@ export default function App() {
     for (let i = 1; i <= 3; i++) {
       const d = new Date();
       d.setDate(d.getDate() - i);
-      const dStr = d.toISOString().split('T')[0];
+      const dStr = getLocalYYYYMMDD(d);
       
       const reportsOnDate = historyReports.filter(r => r.headers?.tanggal === dStr);
       const hasFohOpen = reportsOnDate.some(r => r.formType === 'opening_lobi');
@@ -544,8 +682,9 @@ export default function App() {
       
       {/* Toast Notification */}
       {toastMessage && (
-        <div style={{ position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 9999, backgroundColor: '#1e293b', color: '#fff', padding: '12px 20px', borderRadius: '14px', boxShadow: '0 10px 25px rgba(0,0,0,0.5)', fontSize: '13px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px', border: '1px solid #334155' }}>
-          <Check size={16} style={{ color: '#34d399' }} /> {toastMessage}
+        <div style={{ position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 9999, backgroundColor: toastType === 'error' ? '#7f1d1d' : '#1e293b', color: '#fff', padding: '12px 20px', borderRadius: '14px', boxShadow: '0 10px 25px rgba(0,0,0,0.5)', fontSize: '13px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px', border: toastType === 'error' ? '1px solid #f87171' : '1px solid #334155', maxWidth: '90vw' }}>
+          {toastType === 'error' ? <AlertTriangle size={16} style={{ color: '#fca5a5', flexShrink: 0 }} /> : <Check size={16} style={{ color: '#34d399', flexShrink: 0 }} />}
+          <span>{toastMessage}</span>
         </div>
       )}
 
@@ -755,7 +894,7 @@ export default function App() {
                         setAttendance(resetState);
                         try {
                           if (db) {
-                            const todayStr = new Date().toISOString().split('T')[0];
+                            const todayStr = getLocalYYYYMMDD();
                             await setDoc(doc(db, "wss_system_master", `attendance_${todayStr}`), resetState);
                           }
                         } catch (e) { console.error(e); }
@@ -773,15 +912,15 @@ export default function App() {
                     </div>
                     <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
                       <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Sakit</span>
-                      <strong style={{ color: '#fbbf24', fontSize: '14px' }}>{attendance.sakitList.filter(Boolean).length} Orang</strong>
+                      <strong style={{ color: '#fbbf24', fontSize: '14px' }}>{(attendance.sakitList || []).filter(Boolean).length} Orang</strong>
                     </div>
                     <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
                       <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Izin</span>
-                      <strong style={{ color: '#38bdf8', fontSize: '14px' }}>{attendance.izinList.filter(Boolean).length} Orang</strong>
+                      <strong style={{ color: '#38bdf8', fontSize: '14px' }}>{(attendance.izinList || []).filter(Boolean).length} Orang</strong>
                     </div>
                     <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
                       <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Alpha</span>
-                      <strong style={{ color: '#f87171', fontSize: '14px' }}>{attendance.alphaList.filter(Boolean).length} Orang</strong>
+                      <strong style={{ color: '#f87171', fontSize: '14px' }}>{(attendance.alphaList || []).filter(Boolean).length} Orang</strong>
                     </div>
                   </div>
                 </div>
@@ -959,10 +1098,10 @@ export default function App() {
                     key={item.key}
                     onClick={() => {
                       if (!attendance.isSubmitted) {
-                        alert("Form FOH terkunci! Harap isi dan simpan Daftar Kehadiran Karyawan terlebih dahulu di Dashboard Utama.");
+                        showToast("Form FOH terkunci! Harap isi Daftar Kehadiran Karyawan terlebih dahulu di Dashboard Utama.", "error");
                         return;
                       }
-                      setActiveTab(item.key);
+                      handleOpenChecklistForm(item.key);
                     }}
                     style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', cursor: 'pointer', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: !attendance.isSubmitted ? 0.6 : 1, transition: 'all 0.2s' }}
                   >
@@ -1013,7 +1152,7 @@ export default function App() {
                 return (
                   <div 
                     key={item.key}
-                    onClick={() => setActiveTab(item.key)}
+                    onClick={() => handleOpenChecklistForm(item.key)}
                     style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', cursor: 'pointer', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', transition: 'all 0.2s' }}
                   >
                     <div>
@@ -1091,8 +1230,8 @@ export default function App() {
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
                 {(() => {
-                  const qList = questions[activeTab] || [];
-                  const categories = formCategories[activeTab] || [...new Set(qList.map(q => q.category))];
+                  const qList = (questions[activeTab] || []).filter(q => q.isActive !== false);
+                  const categories = [...new Set([...(formCategories[activeTab] || []), ...qList.map(q => q.category)])];
 
                   return categories.map(catName => {
                     const catQuestions = qList.filter(q => q.category === catName);
@@ -1277,143 +1416,181 @@ export default function App() {
           </div>
         )}
 
-        {/* 6. PANEL ADMIN */}
+        {/* 6. PANEL ADMIN EDITOR SOP */}
         {activeTab === 'admin_panel' && isAdminLoggedIn && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            <div style={{ background: 'linear-gradient(135deg, #0f172a, #7f1d1d, #0f172a)', padding: '24px', borderRadius: '20px', border: '1px solid rgba(220, 38, 38, 0.4)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '20px', borderRadius: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
               <div>
-                <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#f87171', border: '1px solid rgba(220, 38, 38, 0.3)', fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', padding: '4px 12px', borderRadius: '20px', display: 'inline-block', marginBottom: '8px' }}>
-                  Admin Control Panel
-                </span>
-                <h2 style={{ fontSize: '18px', fontWeight: 900, color: '#ffffff', margin: 0 }}>Pengaturan & Editor Pertanyaan SOP</h2>
+                <h2 style={{ fontSize: '16px', fontWeight: 900, color: '#ffffff', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <ShieldCheck size={20} style={{ color: '#34d399' }} /> Panel Editor Master Pertanyaan SOP
+                </h2>
+                <p style={{ fontSize: '12px', color: '#94a3b8', margin: '4px 0 0 0' }}>Edit, tambah, atau pulihkan pertanyaan dari arsip cloud.</p>
               </div>
-              <ShieldCheck size={36} style={{ color: '#f87171' }} />
-            </div>
-
-            <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '4px' }}>
-              {[
-                { key: 'opening_lobi', label: 'FOH Opening' },
-                { key: 'closing_lobi', label: 'FOH Closing' },
-                { key: 'opening_kitchen', label: 'BOH Opening' },
-                { key: 'closing_kitchen', label: 'BOH Closing' }
-              ].map(tab => (
-                <button
-                  key={tab.key}
-                  onClick={() => { setSelectedEditorTab(tab.key); setEditingQuestionId(null); setNewQText(''); }}
-                  style={{ backgroundColor: selectedEditorTab === tab.key ? '#fbbf24' : '#1e293b', color: selectedEditorTab === tab.key ? '#0f172a' : '#cbd5e1', border: '1px solid #334155', padding: '9px 16px', borderRadius: '14px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', whiteSpace: 'nowrap' }}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <select
+                  value={selectedRestoreDate}
+                  onChange={(e) => setSelectedRestoreDate(e.target.value)}
+                  style={{ backgroundColor: '#0f172a', color: '#fbbf24', border: '1px solid #f59e0b', padding: '10px 12px', borderRadius: '12px', fontSize: '12px', fontWeight: 'bold', outline: 'none', cursor: 'pointer' }}
+                  title="Pilih tanggal laporan arsip"
                 >
-                  {tab.label}
+                  <option value="">Semua Tanggal (Terbaru)</option>
+                  {availableArchiveDates.map(d => (
+                    <option key={d} value={d}>Tgl: {d}</option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleRestoreQuestionsFromHistory}
+                  style={{ backgroundColor: '#f59e0b', color: '#0f172a', border: 'none', padding: '10px 16px', borderRadius: '12px', fontSize: '12px', fontWeight: 900, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', boxShadow: '0 4px 12px rgba(245,158,11,0.3)' }}
+                  title="Tarik kembali teks pertanyaan dari laporan pada tanggal terpilih"
+                >
+                  <RefreshCw size={16} /> Pulihkan dari Arsip
                 </button>
-              ))}
+                <button
+                  onClick={() => {
+                    updateCloudMasterConfig(questions, formCategories);
+                    showToast("Seluruh daftar pertanyaan dikunci & disimpan ke Cloud!");
+                  }}
+                  style={{ backgroundColor: '#10b981', color: '#064e3b', border: 'none', padding: '10px 16px', borderRadius: '12px', fontSize: '12px', fontWeight: 900, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', boxShadow: '0 4px 12px rgba(16,185,129,0.3)' }}
+                >
+                  <Cloud size={16} /> Simpan & Kunci ke Cloud
+                </button>
+              </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '20px' }}>
-              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <h3 style={{ fontSize: '14px', fontWeight: 900, color: '#ffffff', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Edit3 size={18} style={{ color: '#fbbf24' }} /> {editingQuestionId ? 'Edit Pertanyaan SOP' : 'Tambah Pertanyaan Baru'}
-                </h3>
-                
-                <form onSubmit={handleSaveQuestion} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: '#cbd5e1', marginBottom: '6px' }}>Pilih Kategori / Area:</label>
-                    <select
-                      value={newQCategory}
-                      onChange={(e) => setNewQCategory(e.target.value)}
-                      style={{ width: '100%', backgroundColor: '#0f172a', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '10px', fontSize: '12px', outline: 'none' }}
-                    >
-                      {(formCategories[selectedEditorTab] || []).map(cat => (
-                        <option key={cat} value={cat}>{cat}</option>
-                      ))}
-                    </select>
-                  </div>
+            {/* EDITOR LENGKAP PERTANYAAN & KATEGORI */}
+            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+              
+              {/* Pilih Form SOP yang ingin diedit */}
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', borderBottom: '1px solid #334155', paddingBottom: '16px' }}>
+                {[
+                  { id: 'opening_lobi', label: 'Opening FOH (Lobi & Bar)' },
+                  { id: 'closing_lobi', label: 'Closing FOH (Lobi & Bar)' },
+                  { id: 'opening_kitchen', label: 'Opening BOH (Kitchen)' },
+                  { id: 'closing_kitchen', label: 'Closing BOH (Kitchen)' }
+                ].map(f => (
+                  <button
+                    key={f.id}
+                    onClick={() => {
+                      setSelectedEditorTab(f.id);
+                      setEditingQuestionId(null);
+                      setNewQText('');
+                      const cats = formCategories[f.id] || ['General'];
+                      setNewQCategory(cats[0]);
+                    }}
+                    style={{
+                      padding: '8px 14px',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                      fontWeight: 'bold',
+                      cursor: 'pointer',
+                      border: '1px solid #334155',
+                      backgroundColor: selectedEditorTab === f.id ? '#dc2626' : '#0f172a',
+                      color: selectedEditorTab === f.id ? '#fff' : '#cbd5e1'
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
 
-                  <div>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: '#cbd5e1', marginBottom: '6px' }}>Teks Pertanyaan / Checklist:</label>
-                    <textarea 
-                      rows={3}
-                      placeholder="Tuliskan poin SOP..."
-                      value={newQText}
-                      onChange={(e) => setNewQText(e.target.value)}
-                      style={{ width: '100%', backgroundColor: '#0f172a', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '10px', fontSize: '12px', outline: 'none' }}
-                      required
-                    />
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <input 
+              {/* Form Tambah / Edit Pertanyaan */}
+              <form onSubmit={handleSaveQuestion} style={{ backgroundColor: '#0f172a', padding: '18px', borderRadius: '16px', border: '1px solid #334155', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <h4 style={{ margin: 0, fontSize: '13px', fontWeight: 'bold', color: '#fbbf24' }}>
+                  {editingQuestionId ? '✏️ Edit Pertanyaan SOP' : '➕ Tambah Pertanyaan Baru'}
+                </h4>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
+                  <input
+                    type="text"
+                    placeholder="Tulis teks pertanyaan SOP..."
+                    value={newQText}
+                    onChange={(e) => setNewQText(e.target.value)}
+                    style={{ backgroundColor: '#1e293b', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '10px 14px', fontSize: '12px', outline: 'none' }}
+                  />
+                  <select
+                    value={newQCategory}
+                    onChange={(e) => setNewQCategory(e.target.value)}
+                    style={{ backgroundColor: '#1e293b', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '10px 14px', fontSize: '12px', outline: 'none' }}
+                  >
+                    {(formCategories[selectedEditorTab] || ['General']).map(cat => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
+                  </select>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#cbd5e1', cursor: 'pointer' }}>
+                    <input
                       type="checkbox"
-                      id="req_photo_chk"
                       checked={newQRequirePhoto}
                       onChange={(e) => setNewQRequirePhoto(e.target.checked)}
-                      style={{ width: '16px', height: '16px', accentColor: '#fbbf24' }}
                     />
-                    <label htmlFor="req_photo_chk" style={{ fontSize: '12px', fontWeight: 'bold', color: '#cbd5e1', cursor: 'pointer' }}>Wajib Lampirkan Foto</label>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: '10px', paddingTop: '6px' }}>
-                    <button 
-                      type="submit"
-                      style={{ flex: 1, backgroundColor: '#fbbf24', color: '#0f172a', border: 'none', padding: '12px', borderRadius: '10px', fontWeight: 900, fontSize: '12px', cursor: 'pointer' }}
-                    >
-                      {editingQuestionId ? 'Simpan Perubahan' : 'Tambah ke SOP'}
-                    </button>
+                    Wajib melampirkan bukti foto kamera/galeri
+                  </label>
+                  <div style={{ display: 'flex', gap: '8px' }}>
                     {editingQuestionId && (
-                      <button 
+                      <button
                         type="button"
                         onClick={() => { setEditingQuestionId(null); setNewQText(''); }}
-                        style={{ backgroundColor: '#475569', color: '#fff', border: 'none', padding: '12px 16px', borderRadius: '10px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer' }}
+                        style={{ backgroundColor: '#334155', color: '#fff', border: 'none', padding: '8px 16px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
                       >
                         Batal
                       </button>
                     )}
-                  </div>
-                </form>
-
-                <div style={{ borderTop: '1px solid #334155', paddingTop: '16px', marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  <h4 style={{ fontSize: '12px', fontWeight: 900, color: '#cbd5e1', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <Layers size={14} style={{ color: '#fbbf24' }} /> Tambah Area / Kategori Baru
-                  </h4>
-                  <form onSubmit={handleAddCategory} style={{ display: 'flex', gap: '8px' }}>
-                    <input 
-                      type="text"
-                      placeholder="Nama Area (e.g. GUDANG)..."
-                      value={newCategoryInput}
-                      onChange={(e) => setNewCategoryInput(e.target.value)}
-                      style={{ flex: 1, backgroundColor: '#0f172a', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', outline: 'none' }}
-                    />
-                    <button type="submit" style={{ backgroundColor: '#334155', color: '#fff', border: '1px solid #475569', fontSize: '12px', fontWeight: 'bold', padding: '8px 14px', borderRadius: '10px', cursor: 'pointer' }}>
-                      Tambah
+                    <button
+                      type="submit"
+                      style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '8px 18px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
+                    >
+                      {editingQuestionId ? 'Update Pertanyaan' : 'Simpan Pertanyaan'}
                     </button>
-                  </form>
+                  </div>
                 </div>
-              </div>
+              </form>
 
-              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <h3 style={{ fontSize: '14px', fontWeight: 900, color: '#ffffff', margin: 0 }}>Daftar Pertanyaan SOP ({selectedEditorTab})</h3>
-                
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '480px', overflowY: 'auto', paddingRight: '4px' }}>
-                  {(questions[selectedEditorTab] || []).map((q, qIdx) => (
-                    <div key={q.id} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '14px 16px', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-                          <span style={{ fontSize: '9px', fontWeight: 900, textTransform: 'uppercase', backgroundColor: 'rgba(251, 191, 36, 0.2)', color: '#fbbf24', padding: '2px 8px', borderRadius: '6px', border: '1px solid rgba(251, 191, 36, 0.3)' }}>{q.category}</span>
-                          {q.requirePhoto && <span style={{ fontSize: '9px', backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#f87171', padding: '2px 6px', borderRadius: '6px', border: '1px solid rgba(220, 38, 38, 0.3)' }}>Wajib Foto</span>}
-                        </div>
-                        <p style={{ fontSize: '12px', fontWeight: 500, color: '#e2e8f0', margin: 0, lineHeight: '1.4' }}>
-                          <strong style={{ color: '#64748b', marginRight: '6px' }}>{qIdx + 1}.</strong> {q.text}
-                        </p>
-                      </div>
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                        <button onClick={() => handleMoveQuestion(qIdx, 'up')} style={{ padding: '6px', backgroundColor: '#1e293b', border: '1px solid #334155', color: '#cbd5e1', borderRadius: '8px', cursor: 'pointer' }} title="Geser Atas"><ArrowUp size={13} /></button>
-                        <button onClick={() => handleMoveQuestion(qIdx, 'down')} style={{ padding: '6px', backgroundColor: '#1e293b', border: '1px solid #334155', color: '#cbd5e1', borderRadius: '8px', cursor: 'pointer' }} title="Geser Bawah"><ArrowDown size={13} /></button>
-                        <button onClick={() => { setEditingQuestionId(q.id); setNewQText(q.text); setNewQCategory(q.category); setNewQRequirePhoto(q.requirePhoto); }} style={{ padding: '6px', backgroundColor: 'rgba(56, 189, 248, 0.2)', border: '1px solid rgba(56, 189, 248, 0.3)', color: '#38bdf8', borderRadius: '8px', cursor: 'pointer' }} title="Edit"><Edit3 size={13} /></button>
-                        <button onClick={() => handleDeleteQuestion(q.id)} style={{ padding: '6px', backgroundColor: 'rgba(248, 113, 113, 0.2)', border: '1px solid rgba(248, 113, 113, 0.3)', color: '#f87171', borderRadius: '8px', cursor: 'pointer' }} title="Hapus"><Trash2 size={13} /></button>
-                      </div>
+              {/* Daftar Pertanyaan Aktif */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <h4 style={{ margin: '0 0 6px 0', fontSize: '13px', fontWeight: 'bold', color: '#cbd5e1' }}>
+                  Daftar Pertanyaan Aktif ({(questions[selectedEditorTab] || []).length} Item):
+                </h4>
+                {(questions[selectedEditorTab] || []).map((q, idx) => (
+                  <div key={q.id} style={{ backgroundColor: '#0f172a', padding: '12px 16px', borderRadius: '12px', border: '1px solid #334155', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ flex: 1 }}>
+                      <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '2px 8px', borderRadius: '6px', marginRight: '8px' }}>
+                        {q.category}
+                      </span>
+                      {q.requirePhoto && (
+                        <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#f87171', backgroundColor: 'rgba(220, 38, 38, 0.15)', padding: '2px 8px', borderRadius: '6px', marginRight: '8px' }}>
+                          Wajib Foto
+                        </span>
+                      )}
+                      <p style={{ margin: '6px 0 0 0', fontSize: '13px', fontWeight: 'bold', color: '#ffffff' }}>
+                        {idx + 1}. {q.text}
+                      </p>
                     </div>
-                  ))}
-                </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <button onClick={() => handleMoveQuestion(idx, 'up')} style={{ backgroundColor: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', padding: '6px', borderRadius: '8px', cursor: 'pointer' }} title="Geser Atas"><ArrowUp size={14} /></button>
+                      <button onClick={() => handleMoveQuestion(idx, 'down')} style={{ backgroundColor: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', padding: '6px', borderRadius: '8px', cursor: 'pointer' }} title="Geser Bawah"><ArrowDown size={14} /></button>
+                      <button
+                        onClick={() => {
+                          setEditingQuestionId(q.id);
+                          setNewQText(q.text);
+                          setNewQCategory(q.category);
+                          setNewQRequirePhoto(q.requirePhoto);
+                        }}
+                        style={{ backgroundColor: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', border: '1px solid rgba(56, 189, 248, 0.3)', padding: '6px 10px', borderRadius: '8px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold' }}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        onClick={() => handleDeleteQuestion(q.id)}
+                        style={{ backgroundColor: 'rgba(248, 113, 113, 0.15)', color: '#f87171', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '6px', borderRadius: '8px', cursor: 'pointer' }}
+                        title="Hapus"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
+
             </div>
           </div>
         )}
@@ -1454,38 +1631,10 @@ export default function App() {
             )}
 
             <div>
-              <h4 style={{ fontSize: '12px', fontWeight: 900, textTransform: 'uppercase', color: '#94a3b8', margin: '0 0 10px 0' }}>Item Pemeriksaan:</h4>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '260px', overflowY: 'auto', paddingRight: '4px' }}>
-                {Object.entries(selectedReport.checklistData || {}).map(([qId, ans], idx) => {
-                  const displayQuestionText = ans.questionText || `Item #${idx + 1}`;
-                  const displayCategory = ans.category || 'General';
-
-                  return (
-                    <div key={idx} style={{ backgroundColor: '#0f172a', padding: '14px', borderRadius: '14px', border: '1px solid #334155', fontSize: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <span style={{ fontSize: '9px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '2px 8px', borderRadius: '6px', border: '1px solid rgba(251, 191, 36, 0.2)', width: 'fit-content' }}>{displayCategory}</span>
-                        <span style={{ fontWeight: 'bold', color: '#ffffff', lineHeight: '1.4' }}>{idx + 1}. {displayQuestionText}</span>
-                        <span style={{ display: 'inline-block', fontWeight: 'bold', padding: '2px 8px', borderRadius: '6px', fontSize: '10px', width: 'fit-content', backgroundColor: ans.status === 'OK' ? 'rgba(16, 185, 129, 0.2)' : 'rgba(248, 113, 113, 0.2)', color: ans.status === 'OK' ? '#34d399' : '#f87171', border: ans.status === 'OK' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(248, 113, 113, 0.3)' }}>
-                          Status: {ans.status}
-                        </span>
-                        {ans.note && <p style={{ color: '#cbd5e1', margin: '4px 0 0 0' }}>Catatan: {ans.note}</p>}
-                      </div>
-                      {ans.photo && (
-                        <div onClick={() => setPreviewImage(ans.photo)} style={{ cursor: 'pointer', flexShrink: 0 }}>
-                          <img src={ans.photo} alt="Bukti" style={{ width: '50px', height: '50px', objectFit: 'cover', borderRadius: '10px', border: '1px solid #334155' }} />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div>
               <button 
                 type="button"
                 onClick={() => setSelectedReport(null)}
-                style={{ width: '100%', backgroundColor: '#334155', color: '#fff', border: '1px solid #475569', padding: '12px', borderRadius: '14px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer' }}
+                style={{ width: '100%', backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '14px', borderRadius: '14px', fontWeight: 900, fontSize: '13px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
               >
                 Tutup Detail
               </button>
@@ -1494,18 +1643,52 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL PREVIEW FOTO FULLSCREEN */}
+      {/* MODAL PREVIEW FOTO BESAR */}
       {previewImage && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 1100, backgroundColor: 'rgba(0,0,0,0.92)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }} onClick={() => setPreviewImage(null)}>
-          <div style={{ position: 'relative', maxWidth: '700px', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }} onClick={(e) => e.stopPropagation()}>
-            <button 
+        <div 
+          onClick={() => setPreviewImage(null)}
+          style={{ position: 'fixed', inset: 0, zIndex: 1100, backgroundColor: 'rgba(0, 0, 0, 0.9)', backdropFilter: 'blur(8px)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '20px' }}
+        >
+          <div style={{ position: 'relative', maxWidth: '90vw', maxHeight: '85vh', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }} onClick={(e) => e.stopPropagation()}>
+            <img 
+              src={previewImage} 
+              alt="Preview Bukti Foto" 
+              style={{ maxWidth: '100%', maxHeight: '75vh', borderRadius: '16px', border: '2px solid #475569', boxShadow: '0 20px 50px rgba(0,0,0,0.8)', objectFit: 'contain' }} 
+            />
+            <button
               onClick={() => setPreviewImage(null)}
-              style={{ position: 'absolute', top: '-45px', right: 0, backgroundColor: '#334155', color: '#fff', border: '1px solid #475569', padding: '8px 12px', borderRadius: '50%', cursor: 'pointer' }}
+              style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '10px 24px', borderRadius: '12px', fontSize: '13px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', boxShadow: '0 4px 12px rgba(220,38,38,0.4)' }}
             >
-              <X size={18} />
+              <X size={16} /> Tutup Preview
             </button>
-            <img src={previewImage} alt="Preview Bukti Full" style={{ maxWidth: '100%', maxHeight: '80vh', objectFit: 'contain', borderRadius: '16px', border: '1px solid #334155', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.8)' }} />
-            <p style={{ fontSize: '11px', color: '#94a3b8', marginTop: '12px' }}>Klik di luar gambar atau tombol tutup untuk keluar</p>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL KONFIRMASI KUSTOM (Pengganti window.confirm) */}
+      {confirmDialog && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 1200, backgroundColor: 'rgba(15, 23, 42, 0.85)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+          <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: '24px', maxWidth: '360px', width: '100%', padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.7)' }}>
+            <h3 style={{ fontSize: '15px', fontWeight: 900, color: '#ffffff', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <AlertTriangle size={18} style={{ color: '#fbbf24' }} /> Konfirmasi Tindakan
+            </h3>
+            <p style={{ fontSize: '13px', color: '#cbd5e1', margin: 0, lineHeight: '1.5' }}>{confirmDialog.message}</p>
+            <div style={{ display: 'flex', gap: '10px', paddingTop: '4px' }}>
+              <button 
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                style={{ flex: 1, backgroundColor: '#334155', color: '#cbd5e1', border: '1px solid #475569', padding: '12px', borderRadius: '14px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer' }}
+              >
+                Batal
+              </button>
+              <button 
+                type="button"
+                onClick={confirmDialog.onConfirm}
+                style={{ flex: 1, backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '12px', borderRadius: '14px', fontWeight: 900, fontSize: '12px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
+              >
+                Ya, Lanjutkan
+              </button>
+            </div>
           </div>
         </div>
       )}
