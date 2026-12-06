@@ -1,11 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
-import { getFirestore, collection, addDoc, getDocs, doc, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+import { 
+  getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  collection, addDoc, doc, setDoc, deleteDoc, onSnapshot 
+} from 'firebase/firestore';
 import { 
   ClipboardCheck, Calendar, Users, FolderArchive, Lock, Unlock, 
   Settings, Key, Plus, Trash2, ArrowUp, ArrowDown, Camera, Check, 
   X, AlertTriangle, Building2, UtensilsCrossed, ChevronRight, RefreshCw, Cloud, Database,
-  LayoutDashboard, ShieldCheck, CheckCircle2, FileText, PieChart, Sparkles, LogOut, Edit3, Layers
+  LayoutDashboard, ShieldCheck, CheckCircle2, FileText, PieChart, Sparkles, LogOut, Edit3, Layers, Wifi, WifiOff, Image as ImageIcon
 } from 'lucide-react';
 
 // =========================================================================
@@ -24,9 +27,16 @@ const FIREBASE_CONFIG = {
 let db = null;
 try {
   const app = initializeApp(FIREBASE_CONFIG);
-  db = getFirestore(app);
+  // Aktifkan cache persisten multi-tab agar data tetap aman saat sinyal lemah & langsung tersinkron ke semua HP
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+  });
 } catch (e) {
-  console.error("Firebase Init Error:", e);
+  try {
+    db = getFirestore();
+  } catch (err) {
+    console.error("Firebase Init Error:", err);
+  }
 }
 
 const DEFAULT_FORM_CATEGORIES = {
@@ -187,6 +197,10 @@ export default function App() {
   const [newQRequirePhoto, setNewQRequirePhoto] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState('');
 
+  // State Branding Perusahaan (Logo & Background)
+  const [companyLogo, setCompanyLogo] = useState('');
+  const [companyBackground, setCompanyBackground] = useState('');
+
   const [questions, setQuestions] = useState(DEFAULT_SOP_QUESTIONS);
   const [formCategories, setFormCategories] = useState(DEFAULT_FORM_CATEGORIES);
   
@@ -215,54 +229,78 @@ export default function App() {
   const [historyTab, setHistoryTab] = useState('foh');
   const [isMasterLoaded, setIsMasterLoaded] = useState(false);
   const [selectedRestoreDate, setSelectedRestoreDate] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [currentDateKey, setCurrentDateKey] = useState(getLocalYYYYMMDD());
+  const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const submitLockRef = useRef(false);
 
   const showToast = (msg, type = 'success') => {
     setToastType(type);
-    setToastMessage(String(msg));
+    setToastMessage(msg);
     setTimeout(() => setToastMessage(''), 3500);
   };
 
-  // Helper: Membuka form checklist & mereset jawaban form sebelumnya agar tidak tercampur
   const handleOpenChecklistForm = (formKey) => {
     setChecklistData({});
-    setHeaders(prev => ({ ...prev, tanggal: getLocalYYYYMMDD() }));
+    setHeaders(prev => ({ ...prev, tanggal: currentDateKey }));
     setActiveTab(formKey);
   };
 
+  // Pantau status koneksi internet perangkat & pergantian hari otomatis (pukul 00:00 WIB)
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      showToast("Koneksi pulih! Data otomatis tersinkron ke Cloud.");
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      showToast("Mode Offline aktif. Data disimpan sementara & akan otomatis terkirim saat online.", "error");
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    const dayCheckInterval = setInterval(() => {
+      const latestDay = getLocalYYYYMMDD();
+      setCurrentDateKey(prev => {
+        if (prev !== latestDay) {
+          setHeaders(h => ({ ...h, tanggal: latestDay }));
+          return latestDay;
+        }
+        return prev;
+      });
+    }, 30000);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      clearInterval(dayCheckInterval);
+    };
+  }, []);
+
+  // Listener Real-Time Laporan Cloud & Konfigurasi Master SOP (Multi-Device)
   useEffect(() => {
     if (!db) return;
     setIsSyncingCloud(true);
 
-    const unsubReports = onSnapshot(collection(db, "wss_sop_reports"), (snapshot) => {
+    const unsubReports = onSnapshot(collection(db, "wss_sop_reports"), { includeMetadataChanges: true }, (snapshot) => {
       const cloudData = [];
       snapshot.forEach((docSnap) => {
-        cloudData.push({ ...docSnap.data(), firestore_id: docSnap.id });
+        cloudData.push({ 
+          ...docSnap.data(), 
+          firestore_id: docSnap.id,
+          isPendingSync: docSnap.metadata.hasPendingWrites 
+        });
       });
       cloudData.sort((a, b) => (b.timestamp_raw || 0) - (a.timestamp_raw || 0));
       setHistoryReports(cloudData);
-      setIsSyncingCloud(false);
+      setIsSyncingCloud(snapshot.metadata.hasPendingWrites);
     }, (error) => {
       console.error("Error listening reports:", error);
       setIsSyncingCloud(false);
     });
 
-    const todayStr = getLocalYYYYMMDD();
-    const unsubAttendance = onSnapshot(doc(db, "wss_system_master", `attendance_${todayStr}`), (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        setAttendance({
-          hadirCount: data.hadirCount || '',
-          sakitList: Array.isArray(data.sakitList) && data.sakitList.length > 0 ? data.sakitList : [''],
-          izinList: Array.isArray(data.izinList) && data.izinList.length > 0 ? data.izinList : [''],
-          alphaList: Array.isArray(data.alphaList) && data.alphaList.length > 0 ? data.alphaList : [''],
-          isSubmitted: Boolean(data.isSubmitted)
-        });
-      }
-    }, (error) => {
-      console.error("Error listening attendance:", error);
-    });
-
-    const unsubMaster = onSnapshot(doc(db, "wss_system_master", "config"), (docSnap) => {
+    const unsubMaster = onSnapshot(doc(db, "wss_system_master", "config"), { includeMetadataChanges: true }, (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
         if (data.questions) {
@@ -274,8 +312,10 @@ export default function App() {
           localStorage.setItem('wss_backup_categories', JSON.stringify(data.formCategories));
         }
         if (data.adminPin) setCurrentMasterPin(data.adminPin);
-      } else {
-        // Cek apakah ada cadangan lokal sebelum membuat default baru
+        if (data.companyLogo !== undefined) setCompanyLogo(data.companyLogo);
+        if (data.companyBackground !== undefined) setCompanyBackground(data.companyBackground);
+      } else if (!docSnap.metadata.fromCache) {
+        // Hanya inisialisasi default jika benar-benar belum ada di server Cloud (bukan dari cache kosong)
         const localQ = localStorage.getItem('wss_backup_questions');
         const localC = localStorage.getItem('wss_backup_categories');
         const initialQ = localQ ? JSON.parse(localQ) : DEFAULT_SOP_QUESTIONS;
@@ -288,30 +328,60 @@ export default function App() {
           questions: initialQ,
           formCategories: initialC,
           adminPin: '1234',
+          companyLogo: '',
+          companyBackground: '',
           updatedAt: Date.now()
         }, { merge: true }).catch(err => console.error("Init master error:", err));
       }
       setIsMasterLoaded(true);
     }, (error) => {
       console.error("Error listening master config:", error);
-      // Fallback ke cadangan lokal jika koneksi cloud bermasalah
-      const localQ = localStorage.getItem('wss_backup_questions');
-      const localC = localStorage.getItem('wss_backup_categories');
-      if (localQ) setQuestions(JSON.parse(localQ));
-      if (localC) setFormCategories(JSON.parse(localC));
       setIsMasterLoaded(true);
     });
 
     return () => {
       unsubReports();
-      unsubAttendance();
       unsubMaster();
     };
   }, []);
 
-  const updateCloudMasterConfig = async (updatedQuestions, updatedCategories) => {
+  // Listener Real-Time Absensi Harian (Otomatis mengikuti tanggal aktif & sinkron semua HP)
+  useEffect(() => {
+    if (!db) return;
+    const unsubAttendance = onSnapshot(doc(db, "wss_system_master", `attendance_${currentDateKey}`), (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setAttendance({
+          hadirCount: data.hadirCount || '',
+          sakitList: Array.isArray(data.sakitList) && data.sakitList.length > 0 ? data.sakitList : [''],
+          izinList: Array.isArray(data.izinList) && data.izinList.length > 0 ? data.izinList : [''],
+          alphaList: Array.isArray(data.alphaList) && data.alphaList.length > 0 ? data.alphaList : [''],
+          isSubmitted: Boolean(data.isSubmitted)
+        });
+      } else {
+        setAttendance({
+          hadirCount: '',
+          sakitList: [''],
+          izinList: [''],
+          alphaList: [''],
+          isSubmitted: false
+        });
+      }
+    }, (error) => {
+      console.error("Error listening attendance:", error);
+    });
+
+    return () => {
+      unsubAttendance();
+    };
+  }, [currentDateKey]);
+
+  const updateCloudMasterConfig = async (updatedQuestions, updatedCategories, updatedPin, updatedBranding = null) => {
     const qToSave = updatedQuestions || questions;
     const cToSave = updatedCategories || formCategories;
+    const pinToSave = updatedPin || currentMasterPin;
+    const logoToSave = updatedBranding && updatedBranding.logo !== undefined ? updatedBranding.logo : companyLogo;
+    const bgToSave = updatedBranding && updatedBranding.bg !== undefined ? updatedBranding.bg : companyBackground;
 
     // Simpan cadangan instan di browser (LocalStorage) agar tidak pernah hilang
     localStorage.setItem('wss_backup_questions', JSON.stringify(qToSave));
@@ -326,9 +396,11 @@ export default function App() {
       await setDoc(doc(db, "wss_system_master", "config"), {
         questions: qToSave,
         formCategories: cToSave,
-        adminPin: currentMasterPin,
+        adminPin: pinToSave,
+        companyLogo: logoToSave,
+        companyBackground: bgToSave,
         updatedAt: Date.now()
-      });
+      }, { merge: true });
       setIsSyncingCloud(false);
     } catch (e) {
       setIsSyncingCloud(false);
@@ -337,7 +409,81 @@ export default function App() {
     }
   };
 
-  const handleVerifyAdminPin = () => {
+  // Handler Upload Logo & Background Perusahaan (Kompresi otomatis agar ringan & cepat sinkron)
+  const handleBrandingUpload = (type, e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.src = event.target.result;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const MAX_DIM = type === 'logo' ? 240 : 800;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > height) {
+          if (width > MAX_DIM) { height *= MAX_DIM / width; width = MAX_DIM; }
+        } else {
+          if (height > MAX_DIM) { width *= MAX_DIM / height; height = MAX_DIM; }
+        }
+
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        // Gunakan PNG untuk logo agar transparansi terjaga, JPEG untuk background agar ukuran kecil
+        const dataUrl = type === 'logo' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.65);
+
+        if (type === 'logo') {
+          setCompanyLogo(dataUrl);
+          updateCloudMasterConfig(null, null, null, { logo: dataUrl });
+          showToast("Logo perusahaan berhasil diperbarui & tersinkron ke semua perangkat!");
+        } else {
+          setCompanyBackground(dataUrl);
+          updateCloudMasterConfig(null, null, null, { bg: dataUrl });
+          showToast("Background logo perusahaan berhasil diperbarui & tersinkron!");
+        }
+      };
+      img.onerror = () => {
+        showToast("Gagal memproses gambar. Pastikan format gambar valid.", "error");
+      };
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleResetBranding = (type) => {
+    if (type === 'logo') {
+      setCompanyLogo('');
+      updateCloudMasterConfig(null, null, null, { logo: '' });
+      showToast("Logo dikembalikan ke ikon default.");
+    } else {
+      setCompanyBackground('');
+      updateCloudMasterConfig(null, null, null, { bg: '' });
+      showToast("Background logo dihapus.");
+    }
+  };
+
+  const handleUpdateAdminPin = (e) => {
+    e.preventDefault();
+    if (!newPinInput.trim() || newPinInput.trim().length < 4) {
+      showToast("PIN baru minimal 4 digit/karakter!", "error");
+      return;
+    }
+    const cleanPin = newPinInput.trim();
+    setCurrentMasterPin(cleanPin);
+    updateCloudMasterConfig(null, null, cleanPin);
+    setNewPinInput('');
+    showToast("PIN Admin berhasil diperbarui & dikunci ke Cloud!");
+  };
+
+  const handleVerifyAdminPin = (e) => {
+    if (e) e.preventDefault();
     if (adminPinInput === currentMasterPin) {
       setIsAdminLoggedIn(true);
       setShowPinModal(false);
@@ -451,15 +597,25 @@ export default function App() {
       showToast("Harap isi jumlah karyawan hadir dengan benar!", "error");
       return;
     }
-    const updatedAttendance = { ...attendance, isSubmitted: true, updatedAt: Date.now() };
+    const cleanSakit = (attendance.sakitList || []).map(s => s.trim()).filter(Boolean);
+    const cleanIzin = (attendance.izinList || []).map(s => s.trim()).filter(Boolean);
+    const cleanAlpha = (attendance.alphaList || []).map(s => s.trim()).filter(Boolean);
+
+    const updatedAttendance = {
+      hadirCount: Number(attendance.hadirCount),
+      sakitList: cleanSakit.length > 0 ? cleanSakit : [''],
+      izinList: cleanIzin.length > 0 ? cleanIzin : [''],
+      alphaList: cleanAlpha.length > 0 ? cleanAlpha : [''],
+      isSubmitted: true,
+      updatedAt: Date.now()
+    };
     setAttendance(updatedAttendance);
 
     try {
       if (db) {
-        const todayStr = getLocalYYYYMMDD();
-        await setDoc(doc(db, "wss_system_master", `attendance_${todayStr}`), updatedAttendance);
+        await setDoc(doc(db, "wss_system_master", `attendance_${currentDateKey}`), updatedAttendance, { merge: true });
       }
-      showToast("Kehadiran karyawan berhasil disimpan ke Cloud!");
+      showToast("Kehadiran karyawan berhasil disimpan & tersinkron ke semua perangkat!");
     } catch (e) {
       console.error("Gagal simpan absen:", e);
       showToast("Gagal menyimpan absen ke cloud.", "error");
@@ -528,8 +684,11 @@ export default function App() {
   const availableArchiveDates = [...new Set(historyReports.map(r => r.headers?.tanggal).filter(Boolean))].sort((a, b) => b.localeCompare(a));
 
   const handlePhotoCapture = (qId, e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
+
+    // Reset input value agar file yang sama bisa dipilih ulang jika diperlukan
+    e.target.value = '';
 
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -537,8 +696,8 @@ export default function App() {
       img.src = event.target.result;
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        const MAX_WIDTH = 350;
-        const MAX_HEIGHT = 350;
+        const MAX_WIDTH = 400;
+        const MAX_HEIGHT = 400;
         let width = img.width;
         let height = img.height;
 
@@ -551,13 +710,20 @@ export default function App() {
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
+        // Isi latar putih agar gambar PNG transparan tidak berubah hitam saat jadi JPEG
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.45);
+        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.5);
         setChecklistData(prev => ({
           ...prev,
           [qId]: { ...(prev[qId] || {}), photo: compressedDataUrl }
         }));
+        showToast("Foto bukti berhasil dilampirkan!");
+      };
+      img.onerror = () => {
+        showToast("Gagal memproses file gambar. Pastikan format gambar valid.", "error");
       };
     };
     reader.readAsDataURL(file);
@@ -571,7 +737,7 @@ export default function App() {
   };
 
   const handleSubmitChecklistForm = async () => {
-    if (isSubmitting) return;
+    if (isSubmitting || submitLockRef.current) return;
     if (!headers.diisiOleh.trim()) { showToast("Nama Petugas / PIC wajib diisi!", "error"); return; }
     if (!headers.diperiksaOleh.trim()) { showToast("Nama Pemeriksa wajib diisi!", "error"); return; }
     
@@ -588,6 +754,7 @@ export default function App() {
       if (q.requirePhoto && !ans.photo) { showToast(`Pertanyaan "${q.text}" wajib menyertakan bukti foto!`, "error"); return; }
     }
 
+    submitLockRef.current = true;
     setIsSubmitting(true);
     try {
       const formattedChecklist = {};
@@ -602,20 +769,24 @@ export default function App() {
         };
       });
 
+      const nowTs = Date.now();
       const reportPayload = {
         formType: activeTab,
         formTitle: getFormTitle(activeTab),
         headers,
         attendance: activeTab.includes('lobi') ? attendance : { isSubmitted: false },
         checklistData: formattedChecklist,
-        timestamp_readable: new Date().toLocaleString('id-ID'),
-        timestamp_raw: Date.now(),
+        timestamp_readable: new Date(nowTs).toLocaleString('id-ID'),
+        timestamp_raw: nowTs,
         dateStr: headers.tanggal
       };
 
-      if (db) await addDoc(collection(db, "wss_sop_reports"), reportPayload);
+      if (db) {
+        const customReportId = `${activeTab}_${headers.tanggal}_${nowTs}`;
+        await setDoc(doc(db, "wss_sop_reports", customReportId), reportPayload);
+      }
 
-      showToast("Laporan berhasil disimpan ke Database Cloud!");
+      showToast("Laporan berhasil disimpan & tersinkron real-time ke semua perangkat!");
       setChecklistData({});
       setActiveTab('dashboard');
     } catch (e) {
@@ -623,6 +794,7 @@ export default function App() {
       showToast("Gagal menyimpan ke server cloud.", "error");
     } finally {
       setIsSubmitting(false);
+      submitLockRef.current = false;
     }
   };
 
@@ -636,7 +808,7 @@ export default function App() {
     }
   };
 
-  const todayDateStr = getLocalYYYYMMDD();
+  const todayDateStr = currentDateKey;
   const todayReports = historyReports.filter(r => r.headers?.tanggal === todayDateStr);
   const totalReportsCount = historyReports.length;
   const fohCount = historyReports.filter(r => r.formType?.includes('lobi')).length;
@@ -678,8 +850,25 @@ export default function App() {
   const missingDays = getMissingDaysSummary();
 
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#0f172a', color: '#f8fafc', fontFamily: 'Inter, system-ui, sans-serif', paddingBottom: '60px' }}>
+    <div style={{ minHeight: '100vh', backgroundColor: '#0f172a', color: '#f8fafc', fontFamily: 'Inter, system-ui, sans-serif', paddingBottom: '60px', position: 'relative' }}>
       
+      {/* BACKGROUND WATERMARK LOGO PERUSAHAAN (Jika diatur oleh Admin) */}
+      {companyBackground && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundImage: `url(${companyBackground})`,
+            backgroundSize: 'cover',
+            backgroundPosition: 'center',
+            backgroundRepeat: 'no-repeat',
+            opacity: 0.14,
+            pointerEvents: 'none',
+            zIndex: 0
+          }}
+        />
+      )}
+
       {/* Toast Notification */}
       {toastMessage && (
         <div style={{ position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 9999, backgroundColor: toastType === 'error' ? '#7f1d1d' : '#1e293b', color: '#fff', padding: '12px 20px', borderRadius: '14px', boxShadow: '0 10px 25px rgba(0,0,0,0.5)', fontSize: '13px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px', border: toastType === 'error' ? '1px solid #f87171' : '1px solid #334155', maxWidth: '90vw' }}>
@@ -689,14 +878,18 @@ export default function App() {
       )}
 
       {/* HEADER UTAMA */}
-      <header style={{ backgroundColor: '#1e293b', borderBottom: '1px solid #334155', padding: '14px 20px', position: 'sticky', top: 0, zIndex: 100 }}>
+      <header style={{ backgroundColor: 'rgba(30, 41, 59, 0.95)', backdropFilter: 'blur(10px)', borderBottom: '1px solid #334155', padding: '14px 20px', position: 'sticky', top: 0, zIndex: 100 }}>
         <div style={{ maxWidth: '1100px', margin: '0 auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{ width: '38px', height: '38px', borderRadius: '12px', background: 'linear-gradient(135deg, #dc2626, #f59e0b)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 12px rgba(220,38,38,0.3)', padding: '6px' }}>
-              <svg viewBox="0 0 512 512" style={{ width: '100%', height: '100%', fill: '#ffffff' }}>
-                <path d="M256 32c125.8 0 228 102.2 228 228 0 42.4-11.4 82.2-31.2 116.4-13.8 24.2-34.4 44.8-58.6 58.6C338.2 456.6 298.4 468 256 468c-125.8 0-228-102.2-228-228S130.2 32 256 32zm0 48c-99.4 0-180 80.6-180 180 0 29.4 7.4 57 20.4 81.2 1.4 2.6 3.6 4.8 6.2 6.2 24.2 13 51.8 20.4 81.2 20.4 99.4 0 180-80.6 180-180S355.4 80 256 80z" />
-                <path d="M256 120c75.1 0 136 60.9 136 136 0 21.3-5.2 41.4-14.4 59.2-4.2 8.2-13.8 11.4-22 7.2-8.2-4.2-11.4-13.8-7.2-22 7.4-14.6 11.6-31.4 11.6-44.4 0-53-43-96-96-96s-96 43-96 96 43 96 96 96c13 0 29.8-4.2 44.4-11.6 8.2-4.2 17.8-1 22 7.2 4.2 8.2 1 17.8-7.2 22C305.4 346.8 285.3 352 264 352c-75.1 0-136-60.9-136-136s60.9-136 136-136z" />
-              </svg>
+            <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: companyLogo ? '#ffffff' : 'linear-gradient(135deg, #dc2626, #f59e0b)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 12px rgba(220,38,38,0.3)', padding: companyLogo ? '3px' : '6px', overflow: 'hidden' }}>
+              {companyLogo ? (
+                <img src={companyLogo} alt="Logo Perusahaan" style={{ width: '100%', height: '100%', objectFit: 'contain', borderRadius: '8px' }} />
+              ) : (
+                <svg viewBox="0 0 512 512" style={{ width: '100%', height: '100%', fill: '#ffffff' }}>
+                  <path d="M256 32c125.8 0 228 102.2 228 228 0 42.4-11.4 82.2-31.2 116.4-13.8 24.2-34.4 44.8-58.6 58.6C338.2 456.6 298.4 468 256 468c-125.8 0-228-102.2-228-228S130.2 32 256 32zm0 48c-99.4 0-180 80.6-180 180 0 29.4 7.4 57 20.4 81.2 1.4 2.6 3.6 4.8 6.2 6.2 24.2 13 51.8 20.4 81.2 20.4 99.4 0 180-80.6 180-180S355.4 80 256 80z" />
+                  <path d="M256 120c75.1 0 136 60.9 136 136 0 21.3-5.2 41.4-14.4 59.2-4.2 8.2-13.8 11.4-22 7.2-8.2-4.2-11.4-13.8-7.2-22 7.4-14.6 11.6-31.4 11.6-44.4 0-53-43-96-96-96s-96 43-96 96 43 96 96 96c13 0 29.8-4.2 44.4-11.6 8.2-4.2 17.8-1 22 7.2 4.2 8.2 1 17.8-7.2 22C305.4 346.8 285.3 352 264 352c-75.1 0-136-60.9-136-136s60.9-136 136-136z" />
+                </svg>
+              )}
             </div>
             <div>
               <h1 style={{ fontSize: '15px', fontWeight: 900, color: '#ffffff', margin: 0, letterSpacing: '0.5px' }}>WARUNG SAMBAL SAMUDA</h1>
@@ -705,11 +898,9 @@ export default function App() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            {isSyncingCloud && (
-              <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', backgroundColor: 'rgba(245, 158, 11, 0.1)', color: '#fcd34d', padding: '6px 12px', borderRadius: '10px', border: '1px solid rgba(245, 158, 11, 0.2)' }}>
-                <RefreshCw size={12} style={{ animation: 'spin 1s linear infinite' }} /> Sync
-              </span>
-            )}
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 'bold', backgroundColor: isOnline ? (isSyncingCloud ? 'rgba(245, 158, 11, 0.15)' : 'rgba(16, 185, 129, 0.15)') : 'rgba(220, 38, 38, 0.2)', color: isOnline ? (isSyncingCloud ? '#fcd34d' : '#34d399') : '#fca5a5', padding: '6px 12px', borderRadius: '10px', border: isOnline ? (isSyncingCloud ? '1px solid rgba(245, 158, 11, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)') : '1px solid rgba(220, 38, 38, 0.4)' }}>
+              {!isOnline ? <><WifiOff size={12} /> Offline</> : isSyncingCloud ? <><RefreshCw size={12} /> Menyinkronkan...</> : <><Wifi size={12} /> Cloud Live</>}
+            </span>
 
             {isAdminLoggedIn ? (
               <button 
@@ -731,7 +922,7 @@ export default function App() {
       </header>
 
       {/* NAVIGASI TABS */}
-      <nav style={{ backgroundColor: '#1e293b', borderBottom: '1px solid #334155', position: 'sticky', top: '67px', zIndex: 90, overflowX: 'auto', whiteSpace: 'nowrap' }}>
+      <nav style={{ backgroundColor: 'rgba(30, 41, 59, 0.92)', backdropFilter: 'blur(8px)', borderBottom: '1px solid #334155', position: 'sticky', top: '69px', zIndex: 90, overflowX: 'auto', whiteSpace: 'nowrap' }}>
         <div style={{ maxWidth: '1100px', margin: '0 auto', display: 'flex', gap: '8px', padding: '8px 20px' }}>
           {[
             { id: 'dashboard', label: 'Dashboard Utama', icon: <LayoutDashboard size={15} /> },
@@ -766,7 +957,7 @@ export default function App() {
       </nav>
 
       {/* CONTAINER UTAMA */}
-      <main style={{ maxWidth: '1100px', margin: '24px auto', padding: '0 20px' }}>
+      <main style={{ maxWidth: '1100px', margin: '24px auto', padding: '0 20px', position: 'relative', zIndex: 10 }}>
 
         {/* 1. DASHBOARD */}
         {activeTab === 'dashboard' && (
@@ -813,6 +1004,25 @@ export default function App() {
             )}
 
             <div style={{ background: 'linear-gradient(135deg, #7f1d1d, #0f172a, #78350f)', padding: '28px', borderRadius: '20px', border: '1px solid rgba(220, 38, 38, 0.4)', boxShadow: '0 10px 30px rgba(0,0,0,0.3)', position: 'relative', overflow: 'hidden' }}>
+              {(companyBackground || companyLogo) && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    right: '20px',
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: '180px',
+                    height: '180px',
+                    backgroundImage: `url(${companyBackground || companyLogo})`,
+                    backgroundSize: 'contain',
+                    backgroundPosition: 'center',
+                    backgroundRepeat: 'no-repeat',
+                    opacity: 0.22,
+                    pointerEvents: 'none',
+                    zIndex: 1
+                  }}
+                />
+              )}
               <div style={{ position: 'relative', zIndex: 10, maxWidth: '650px' }}>
                 <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.3)', color: '#fca5a5', border: '1px solid rgba(220, 38, 38, 0.4)', fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', padding: '4px 12px', borderRadius: '20px', display: 'inline-block', marginBottom: '12px' }}>
                   Operational Control Center
@@ -894,8 +1104,7 @@ export default function App() {
                         setAttendance(resetState);
                         try {
                           if (db) {
-                            const todayStr = getLocalYYYYMMDD();
-                            await setDoc(doc(db, "wss_system_master", `attendance_${todayStr}`), resetState);
+                            await setDoc(doc(db, "wss_system_master", `attendance_${currentDateKey}`), resetState, { merge: true });
                           }
                         } catch (e) { console.error(e); }
                       }}
@@ -1385,6 +1594,11 @@ export default function App() {
                           {rep.formTitle}
                         </span>
                         <span style={{ fontSize: '11px', color: '#94a3b8' }}>{rep.timestamp_readable}</span>
+                        {rep.isPendingSync ? (
+                          <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(245, 158, 11, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>⏳ Menunggu Sinyal Sync</span>
+                        ) : (
+                          <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#34d399', backgroundColor: 'rgba(16, 185, 129, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>☁️ Tersinkron</span>
+                        )}
                       </div>
                       <p style={{ fontSize: '12px', color: '#cbd5e1', margin: 0 }}>
                         Petugas: <strong style={{ color: '#ffffff' }}>{rep.headers?.diisiOleh}</strong> | Pemeriksa: <strong style={{ color: '#ffffff' }}>{rep.headers?.diperiksaOleh}</strong>
@@ -1416,7 +1630,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 6. PANEL ADMIN EDITOR SOP */}
+        {/* 6. PANEL ADMIN EDITOR SOP & BRANDING */}
         {activeTab === 'admin_panel' && isAdminLoggedIn && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '20px', borderRadius: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
@@ -1424,7 +1638,7 @@ export default function App() {
                 <h2 style={{ fontSize: '16px', fontWeight: 900, color: '#ffffff', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <ShieldCheck size={20} style={{ color: '#34d399' }} /> Panel Editor Master Pertanyaan SOP
                 </h2>
-                <p style={{ fontSize: '12px', color: '#94a3b8', margin: '4px 0 0 0' }}>Edit, tambah, atau pulihkan pertanyaan dari arsip cloud.</p>
+                <p style={{ fontSize: '12px', color: '#94a3b8', margin: '4px 0 0 0' }}>Edit logo perusahaan, background, PIN, atau pertanyaan SOP.</p>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <select
@@ -1456,6 +1670,109 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {/* PENGATURAN LOGO & BACKGROUND PERUSAHAAN */}
+            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '20px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
+                <ImageIcon size={18} style={{ color: '#fbbf24' }} />
+                <div>
+                  <h3 style={{ fontSize: '14px', fontWeight: 900, color: '#ffffff', margin: 0 }}>Kustomisasi Logo & Background Perusahaan</h3>
+                  <p style={{ fontSize: '11px', color: '#94a3b8', margin: '2px 0 0 0' }}>Perubahan otomatis tersinkron ke seluruh perangkat staf secara real-time.</p>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '16px' }}>
+                {/* KARTU LOGO HEADER */}
+                <div style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '16px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{ width: '54px', height: '54px', borderRadius: '12px', backgroundColor: '#ffffff', border: '1px solid #475569', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', padding: '4px', flexShrink: 0 }}>
+                      {companyLogo ? (
+                        <img src={companyLogo} alt="Preview Logo" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                      ) : (
+                        <span style={{ fontSize: '10px', color: '#64748b', fontWeight: 'bold', textAlign: 'center' }}>Default</span>
+                      )}
+                    </div>
+                    <div>
+                      <strong style={{ fontSize: '13px', color: '#ffffff', display: 'block' }}>Logo Header Utama</strong>
+                      <span style={{ fontSize: '11px', color: '#94a3b8' }}>Tampil di pojok kiri atas aplikasi.</span>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <label style={{ flex: 1, textAlign: 'center', backgroundColor: '#334155', color: '#ffffff', border: '1px solid #475569', padding: '8px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
+                      📁 Upload Logo
+                      <input type="file" accept="image/*" onChange={(e) => handleBrandingUpload('logo', e)} style={{ display: 'none' }} />
+                    </label>
+                    {companyLogo && (
+                      <button
+                        type="button"
+                        onClick={() => handleResetBranding('logo')}
+                        style={{ backgroundColor: 'rgba(248, 113, 113, 0.15)', color: '#fca5a5', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '8px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* KARTU BACKGROUND WATERMARK */}
+                <div style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '16px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{ width: '54px', height: '54px', borderRadius: '12px', backgroundColor: '#1e293b', border: '1px solid #475569', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
+                      {companyBackground ? (
+                        <img src={companyBackground} alt="Preview BG" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      ) : (
+                        <span style={{ fontSize: '10px', color: '#64748b', fontWeight: 'bold', textAlign: 'center' }}>Kosong</span>
+                      )}
+                    </div>
+                    <div>
+                      <strong style={{ fontSize: '13px', color: '#ffffff', display: 'block' }}>Background / Watermark Logo</strong>
+                      <span style={{ fontSize: '11px', color: '#94a3b8' }}>Tampil transparan di latar belakang & banner.</span>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <label style={{ flex: 1, textAlign: 'center', backgroundColor: '#334155', color: '#ffffff', border: '1px solid #475569', padding: '8px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
+                      🖼️ Upload Background
+                      <input type="file" accept="image/*" onChange={(e) => handleBrandingUpload('bg', e)} style={{ display: 'none' }} />
+                    </label>
+                    {companyBackground && (
+                      <button
+                        type="button"
+                        onClick={() => handleResetBranding('bg')}
+                        style={{ backgroundColor: 'rgba(248, 113, 113, 0.15)', color: '#fca5a5', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '8px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
+                      >
+                        Hapus
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* PENGATURAN PIN ADMIN */}
+            <form onSubmit={handleUpdateAdminPin} style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '16px 20px', borderRadius: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <Key size={18} style={{ color: '#fbbf24' }} />
+                <div>
+                  <strong style={{ fontSize: '13px', color: '#ffffff', display: 'block' }}>Keamanan PIN Admin (Saat ini: {currentMasterPin})</strong>
+                  <span style={{ fontSize: '11px', color: '#94a3b8' }}>Ganti PIN akses editor SOP agar hanya manajemen yang dapat mengubah soal.</span>
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <input
+                  type="text"
+                  placeholder="PIN Baru (min 4 karakter)"
+                  value={newPinInput}
+                  onChange={(e) => setNewPinInput(e.target.value)}
+                  style={{ backgroundColor: '#0f172a', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', outline: 'none' }}
+                />
+                <button
+                  type="submit"
+                  style={{ backgroundColor: '#334155', color: '#fbbf24', border: '1px solid #475569', padding: '8px 14px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
+                >
+                  Ubah PIN
+                </button>
+              </div>
+            </form>
 
             {/* EDITOR LENGKAP PERTANYAAN & KATEGORI */}
             <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -1630,6 +1947,76 @@ export default function App() {
               </div>
             )}
 
+            {/* DAFTAR HASIL CHECKLIST YANG SUDAH DIINPUT */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <strong style={{ fontSize: '13px', color: '#ffffff', borderBottom: '1px solid #334155', paddingBottom: '8px' }}>
+                Hasil Pemeriksaan Checklist ({Object.keys(selectedReport.checklistData || {}).length} Item):
+              </strong>
+              
+              {Object.entries(selectedReport.checklistData || {}).length === 0 ? (
+                <p style={{ fontSize: '12px', color: '#94a3b8', fontStyle: 'italic' }}>Tidak ada rincian item checklist pada laporan ini.</p>
+              ) : (
+                Object.entries(selectedReport.checklistData || {}).map(([qId, ans], idx) => {
+                  const masterList = questions[selectedReport.formType] || [];
+                  const foundMaster = masterList.find(m => m.id === qId);
+                  const displayQuestionText = ans.questionText || (foundMaster ? foundMaster.text : `Pertanyaan #${idx + 1}`);
+                  const displayCategory = ans.category || (foundMaster ? foundMaster.category : 'General');
+
+                  return (
+                    <div key={qId} style={{ backgroundColor: '#0f172a', padding: '14px', borderRadius: '14px', border: '1px solid #334155', display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                        <div style={{ flex: 1 }}>
+                          <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '2px 8px', borderRadius: '6px', marginRight: '6px' }}>
+                            {displayCategory}
+                          </span>
+                          <span style={{ color: '#f8fafc', fontWeight: 'bold', lineHeight: '1.5' }}>
+                            {idx + 1}. {displayQuestionText}
+                          </span>
+                        </div>
+                        <span style={{
+                          padding: '4px 10px',
+                          borderRadius: '8px',
+                          fontSize: '11px',
+                          fontWeight: 900,
+                          whiteSpace: 'nowrap',
+                          backgroundColor: ans.status === 'OK' ? 'rgba(16, 185, 129, 0.2)' : 'rgba(220, 38, 38, 0.2)',
+                          color: ans.status === 'OK' ? '#34d399' : '#f87171',
+                          border: ans.status === 'OK' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(220, 38, 38, 0.3)'
+                        }}>
+                          {ans.status === 'OK' ? '✓ OK' : '✕ TIDAK'}
+                        </span>
+                      </div>
+
+                      {ans.note && (
+                        <div style={{ backgroundColor: 'rgba(127, 29, 29, 0.25)', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '8px 12px', borderRadius: '10px', color: '#fca5a5', fontSize: '11px' }}>
+                          <strong>Catatan Kendala:</strong> {ans.note}
+                        </div>
+                      )}
+
+                      {ans.photo && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '4px' }}>
+                          <img 
+                            src={ans.photo} 
+                            alt="Bukti Foto" 
+                            onClick={() => setPreviewImage(ans.photo)}
+                            style={{ width: '56px', height: '56px', objectFit: 'cover', borderRadius: '10px', border: '1px solid #475569', cursor: 'pointer' }}
+                            title="Klik untuk memperbesar foto"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setPreviewImage(ans.photo)}
+                            style={{ backgroundColor: '#1e293b', color: '#38bdf8', border: '1px solid #334155', padding: '6px 12px', borderRadius: '8px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}
+                          >
+                            🔍 Perbesar Foto Bukti
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
             <div>
               <button 
                 type="button"
@@ -1696,7 +2083,7 @@ export default function App() {
       {/* MODAL PIN LOGIN ADMIN */}
       {showPinModal && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 1000, backgroundColor: 'rgba(15, 23, 42, 0.85)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
-          <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: '24px', maxWidth: '340px', width: '100%', padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.7)' }}>
+          <form onSubmit={handleVerifyAdminPin} style={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: '24px', maxWidth: '340px', width: '100%', padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.7)' }}>
             <h3 style={{ fontSize: '15px', fontWeight: 900, color: '#ffffff', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
               <Lock size={18} style={{ color: '#dc2626' }} /> Masukkan PIN Admin
             </h3>
@@ -1718,14 +2105,13 @@ export default function App() {
                 Batal
               </button>
               <button 
-                type="button"
-                onClick={handleVerifyAdminPin}
+                type="submit"
                 style={{ flex: 1, backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '12px', borderRadius: '14px', fontWeight: 900, fontSize: '12px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
               >
                 Masuk
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
