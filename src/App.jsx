@@ -1,13 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { 
-  getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  collection, addDoc, doc, setDoc, deleteDoc, onSnapshot 
+  getFirestore, initializeFirestore, memoryLocalCache,
+  collection, doc, setDoc, deleteDoc, onSnapshot, query, orderBy, limit 
 } from 'firebase/firestore';
+import { 
+  getStorage, ref as storageRef, uploadString, getDownloadURL 
+} from 'firebase/storage';
 import { 
   ClipboardCheck, Calendar, Users, FolderArchive, Lock, Unlock, 
   Settings, Key, Plus, Trash2, ArrowUp, ArrowDown, Camera, Check, 
-  X, AlertTriangle, Building2, UtensilsCrossed, ChevronRight, RefreshCw, Cloud, Database,
+  X, AlertTriangle, Building2, UtensilsCrossed, ChevronRight, ChevronLeft, RefreshCw, Cloud, Database,
   LayoutDashboard, ShieldCheck, CheckCircle2, FileText, PieChart, Sparkles, LogOut, Edit3, Layers, Wifi, WifiOff, Image as ImageIcon
 } from 'lucide-react';
 
@@ -25,15 +28,19 @@ const FIREBASE_CONFIG = {
 };
 
 let db = null;
+let storage = null;
 try {
   const app = initializeApp(FIREBASE_CONFIG);
-  // Aktifkan cache persisten multi-tab agar data tetap aman saat sinyal lemah & langsung tersinkron ke semua HP
+  // Gunakan memoryLocalCache + experimentalAutoDetectLongPolling agar koneksi langsung tembus ke server Firestore tanpa terhambat IndexedDB/WebChannel
   db = initializeFirestore(app, {
-    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+    localCache: memoryLocalCache(),
+    experimentalAutoDetectLongPolling: true
   });
+  storage = getStorage(app);
 } catch (e) {
   try {
     db = getFirestore();
+    storage = getStorage();
   } catch (err) {
     console.error("Firebase Init Error:", err);
   }
@@ -196,8 +203,8 @@ export default function App() {
   const [newQCategory, setNewQCategory] = useState('Lobi');
   const [newQRequirePhoto, setNewQRequirePhoto] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState('');
-
-  // State Branding Perusahaan (Logo & Background)
+  const [selectedQuestionIds, setSelectedQuestionIds] = useState([]);
+  const [selectedReportIds, setSelectedReportIds] = useState([]);
   const [companyLogo, setCompanyLogo] = useState('');
   const [companyBackground, setCompanyBackground] = useState('');
 
@@ -234,6 +241,13 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const submitLockRef = useRef(false);
 
+  // State Kalender Hasil Checklist Keseluruhan
+  const [calendarMonth, setCalendarMonth] = useState(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState(getLocalYYYYMMDD());
+
   const showToast = (msg, type = 'success') => {
     setToastType(type);
     setToastMessage(msg);
@@ -244,6 +258,93 @@ export default function App() {
     setChecklistData({});
     setHeaders(prev => ({ ...prev, tanggal: currentDateKey }));
     setActiveTab(formKey);
+  };
+
+  const handleSaveAttendance = async () => {
+    if (!attendance.hadirCount || Number(attendance.hadirCount) <= 0) {
+      showToast("Jumlah karyawan hadir wajib diisi (minimal 1)!", "error");
+      return;
+    }
+    const cleanedData = {
+      hadirCount: attendance.hadirCount,
+      sakitList: (attendance.sakitList || []).map(s => s.trim()).filter(Boolean),
+      izinList: (attendance.izinList || []).map(s => s.trim()).filter(Boolean),
+      alphaList: (attendance.alphaList || []).map(s => s.trim()).filter(Boolean),
+      isSubmitted: true,
+      updatedAt: Date.now()
+    };
+    setAttendance({
+      ...cleanedData,
+      sakitList: cleanedData.sakitList.length > 0 ? cleanedData.sakitList : [''],
+      izinList: cleanedData.izinList.length > 0 ? cleanedData.izinList : [''],
+      alphaList: cleanedData.alphaList.length > 0 ? cleanedData.alphaList : ['']
+    });
+    try {
+      if (db) {
+        await setDoc(doc(db, "wss_system_master", `attendance_${currentDateKey}`), cleanedData, { merge: true });
+      }
+      showToast("Kehadiran karyawan tersimpan & tersinkron ke semua perangkat!");
+    } catch (e) {
+      console.error("Gagal simpan absensi:", e);
+      showToast("Tersimpan lokal, gagal sinkron ke Cloud.", "error");
+    }
+  };
+
+  const handleMoveQuestion = (index, direction) => {
+    const currentList = [...(questions[selectedEditorTab] || [])];
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= currentList.length) return;
+    const temp = currentList[index];
+    currentList[index] = currentList[targetIndex];
+    currentList[targetIndex] = temp;
+    const updatedQuestions = { ...questions, [selectedEditorTab]: currentList };
+    setQuestions(updatedQuestions);
+    updateCloudMasterConfig(updatedQuestions, null);
+  };
+
+  const handleRestoreQuestionsFromHistory = () => {
+    const filteredReports = selectedRestoreDate
+      ? historyReports.filter(r => r.headers?.tanggal === selectedRestoreDate)
+      : historyReports;
+
+    if (filteredReports.length === 0) {
+      showToast("Tidak ada data arsip laporan pada tanggal tersebut.", "error");
+      return;
+    }
+
+    const restoredQuestions = { ...questions };
+    const restoredCategories = { ...formCategories };
+    const formKeys = ['opening_lobi', 'closing_lobi', 'opening_kitchen', 'closing_kitchen'];
+    let restoredCount = 0;
+
+    formKeys.forEach(fKey => {
+      const latestReportForForm = filteredReports.find(r => r.formType === fKey && r.checklistData && Object.keys(r.checklistData).length > 0);
+      if (latestReportForForm) {
+        const entries = Object.entries(latestReportForForm.checklistData);
+        const extractedList = entries.map(([qId, item], idx) => ({
+          id: qId || `restored_${fKey}_${idx}`,
+          text: item.questionText || `Pertanyaan #${idx + 1}`,
+          category: item.category || (restoredCategories[fKey]?.[0] || 'General'),
+          requirePhoto: Boolean(item.photo),
+          requireNoteOnNotOk: true,
+          isActive: true
+        }));
+        restoredQuestions[fKey] = extractedList;
+        const extractedCats = [...new Set(extractedList.map(q => q.category).filter(Boolean))];
+        restoredCategories[fKey] = [...new Set([...(restoredCategories[fKey] || []), ...extractedCats])];
+        restoredCount++;
+      }
+    });
+
+    if (restoredCount === 0) {
+      showToast("Tidak ditemukan rincian pertanyaan pada arsip tersebut.", "error");
+      return;
+    }
+
+    setQuestions(restoredQuestions);
+    setFormCategories(restoredCategories);
+    updateCloudMasterConfig(restoredQuestions, restoredCategories);
+    showToast(`Berhasil memulihkan pertanyaan untuk ${restoredCount} form SOP & menguncinya ke Cloud!`);
   };
 
   // Pantau status koneksi internet perangkat & pergantian hari otomatis (pukul 00:00 WIB)
@@ -283,24 +384,31 @@ export default function App() {
     if (!db) return;
     setIsSyncingCloud(true);
 
-    const unsubReports = onSnapshot(collection(db, "wss_sop_reports"), { includeMetadataChanges: true }, (snapshot) => {
+    // Ambil 120 laporan terbaru secara langsung dari server (cukup untuk 1 bulan penuh pada kalender + rekap cepat)
+    const reportsQuery = query(
+      collection(db, "wss_sop_reports"),
+      orderBy("timestamp_raw", "desc"),
+      limit(120)
+    );
+
+    const unsubReports = onSnapshot(reportsQuery, (snapshot) => {
       const cloudData = [];
       snapshot.forEach((docSnap) => {
         cloudData.push({ 
           ...docSnap.data(), 
           firestore_id: docSnap.id,
-          isPendingSync: docSnap.metadata.hasPendingWrites 
+          isPendingSync: snapshot.metadata.hasPendingWrites 
         });
       });
-      cloudData.sort((a, b) => (b.timestamp_raw || 0) - (a.timestamp_raw || 0));
       setHistoryReports(cloudData);
-      setIsSyncingCloud(snapshot.metadata.hasPendingWrites);
+      setIsSyncingCloud(false);
     }, (error) => {
       console.error("Error listening reports:", error);
       setIsSyncingCloud(false);
+      showToast("Gagal membaca laporan dari Cloud. Periksa koneksi / Firestore Rules!", "error");
     });
 
-    const unsubMaster = onSnapshot(doc(db, "wss_system_master", "config"), { includeMetadataChanges: true }, (docSnap) => {
+    const unsubMaster = onSnapshot(doc(db, "wss_system_master", "config"), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
         if (data.questions) {
@@ -314,8 +422,7 @@ export default function App() {
         if (data.adminPin) setCurrentMasterPin(data.adminPin);
         if (data.companyLogo !== undefined) setCompanyLogo(data.companyLogo);
         if (data.companyBackground !== undefined) setCompanyBackground(data.companyBackground);
-      } else if (!docSnap.metadata.fromCache) {
-        // Hanya inisialisasi default jika benar-benar belum ada di server Cloud (bukan dari cache kosong)
+      } else {
         const localQ = localStorage.getItem('wss_backup_questions');
         const localC = localStorage.getItem('wss_backup_categories');
         const initialQ = localQ ? JSON.parse(localQ) : DEFAULT_SOP_QUESTIONS;
@@ -496,7 +603,10 @@ export default function App() {
 
   const handleSaveQuestion = (e) => {
     e.preventDefault();
-    if (!newQText.trim()) return;
+    if (!newQText.trim()) {
+      showToast("Teks pertanyaan SOP tidak boleh kosong!", "error");
+      return;
+    }
 
     const currentList = [...(questions[selectedEditorTab] || [])];
     if (editingQuestionId) {
@@ -504,7 +614,7 @@ export default function App() {
       if (idx !== -1) {
         currentList[idx] = {
           ...currentList[idx],
-          text: newQText,
+          text: newQText.trim(),
           category: newQCategory,
           requirePhoto: newQRequirePhoto
         };
@@ -513,7 +623,7 @@ export default function App() {
       const newId = `q_${Date.now()}`;
       currentList.push({
         id: newId,
-        text: newQText,
+        text: newQText.trim(),
         category: newQCategory,
         requirePhoto: newQRequirePhoto,
         requireNoteOnNotOk: true,
@@ -527,7 +637,30 @@ export default function App() {
 
     setEditingQuestionId(null);
     setNewQText('');
-    showToast("Pertanyaan SOP berhasil disimpan!");
+    setNewQRequirePhoto(false);
+    showToast("Pertanyaan SOP berhasil disimpan & disinkronkan!");
+  };
+
+  const handleAddCategory = () => {
+    const cleanCat = newCategoryInput.trim();
+    if (!cleanCat) {
+      showToast("Nama kategori area tidak boleh kosong!", "error");
+      return;
+    }
+    const existingCats = formCategories[selectedEditorTab] || [];
+    if (existingCats.some(c => c.toLowerCase() === cleanCat.toLowerCase())) {
+      showToast("Kategori tersebut sudah ada!", "error");
+      return;
+    }
+    const updatedCats = {
+      ...formCategories,
+      [selectedEditorTab]: [...existingCats, cleanCat]
+    };
+    setFormCategories(updatedCats);
+    setNewQCategory(cleanCat);
+    setNewCategoryInput('');
+    updateCloudMasterConfig(null, updatedCats);
+    showToast(`Kategori "${cleanCat}" berhasil ditambahkan!`);
   };
 
   const handleDeleteQuestion = (qId) => {
@@ -537,6 +670,7 @@ export default function App() {
         const currentList = (questions[selectedEditorTab] || []).filter(q => q.id !== qId);
         const updatedQuestions = { ...questions, [selectedEditorTab]: currentList };
         setQuestions(updatedQuestions);
+        setSelectedQuestionIds(prev => prev.filter(id => id !== qId));
         updateCloudMasterConfig(updatedQuestions, null);
         showToast("Pertanyaan berhasil dihapus.");
         setConfirmDialog(null);
@@ -544,33 +678,35 @@ export default function App() {
     });
   };
 
-  const handleMoveQuestion = (index, direction) => {
-    const list = [...(questions[selectedEditorTab] || [])];
-    const targetIdx = direction === 'up' ? index - 1 : index + 1;
-    if (targetIdx < 0 || targetIdx >= list.length) return;
-    const temp = list[index];
-    list[index] = list[targetIdx];
-    list[targetIdx] = temp;
-
-    const updatedQuestions = { ...questions, [selectedEditorTab]: list };
-    setQuestions(updatedQuestions);
-    updateCloudMasterConfig(updatedQuestions, null);
+  const handleBulkDeleteQuestions = () => {
+    if (selectedQuestionIds.length === 0) return;
+    setConfirmDialog({
+      message: `Yakin ingin menghapus ${selectedQuestionIds.length} pertanyaan SOP yang dipilih secara permanen?`,
+      onConfirm: () => {
+        const currentList = (questions[selectedEditorTab] || []).filter(q => !selectedQuestionIds.includes(q.id));
+        const updatedQuestions = { ...questions, [selectedEditorTab]: currentList };
+        setQuestions(updatedQuestions);
+        updateCloudMasterConfig(updatedQuestions, null);
+        showToast(`${selectedQuestionIds.length} pertanyaan berhasil dihapus sekaligus!`);
+        setSelectedQuestionIds([]);
+        setConfirmDialog(null);
+      }
+    });
   };
 
-  const handleAddCategory = (e) => {
-    e.preventDefault();
-    if (!newCategoryInput.trim()) return;
-    const upperCat = newCategoryInput.trim();
-    const currentCats = formCategories[selectedEditorTab] || [];
-    if (currentCats.includes(upperCat)) {
-      showToast("Kategori tersebut sudah ada!", "error");
-      return;
+  const toggleSelectQuestion = (qId) => {
+    setSelectedQuestionIds(prev =>
+      prev.includes(qId) ? prev.filter(id => id !== qId) : [...prev, qId]
+    );
+  };
+
+  const toggleSelectAllQuestions = () => {
+    const currentList = questions[selectedEditorTab] || [];
+    if (selectedQuestionIds.length === currentList.length && currentList.length > 0) {
+      setSelectedQuestionIds([]);
+    } else {
+      setSelectedQuestionIds(currentList.map(q => q.id));
     }
-    const updatedCats = { ...formCategories, [selectedEditorTab]: [...currentCats, upperCat] };
-    setFormCategories(updatedCats);
-    updateCloudMasterConfig(null, updatedCats);
-    setNewCategoryInput('');
-    showToast("Kategori baru berhasil ditambahkan!");
   };
 
   const handleDeleteReportFromCloud = (firestoreId) => {
@@ -581,6 +717,7 @@ export default function App() {
         try {
           if (db && firestoreId) {
             await deleteDoc(doc(db, "wss_sop_reports", firestoreId));
+            setSelectedReportIds(prev => prev.filter(id => id !== firestoreId));
             showToast("Laporan berhasil dihapus!");
           }
         } catch (e) {
@@ -592,91 +729,41 @@ export default function App() {
     });
   };
 
-  const handleSaveAttendance = async () => {
-    if (!attendance.hadirCount || Number(attendance.hadirCount) <= 0) {
-      showToast("Harap isi jumlah karyawan hadir dengan benar!", "error");
-      return;
-    }
-    const cleanSakit = (attendance.sakitList || []).map(s => s.trim()).filter(Boolean);
-    const cleanIzin = (attendance.izinList || []).map(s => s.trim()).filter(Boolean);
-    const cleanAlpha = (attendance.alphaList || []).map(s => s.trim()).filter(Boolean);
-
-    const updatedAttendance = {
-      hadirCount: Number(attendance.hadirCount),
-      sakitList: cleanSakit.length > 0 ? cleanSakit : [''],
-      izinList: cleanIzin.length > 0 ? cleanIzin : [''],
-      alphaList: cleanAlpha.length > 0 ? cleanAlpha : [''],
-      isSubmitted: true,
-      updatedAt: Date.now()
-    };
-    setAttendance(updatedAttendance);
-
-    try {
-      if (db) {
-        await setDoc(doc(db, "wss_system_master", `attendance_${currentDateKey}`), updatedAttendance, { merge: true });
-      }
-      showToast("Kehadiran karyawan berhasil disimpan & tersinkron ke semua perangkat!");
-    } catch (e) {
-      console.error("Gagal simpan absen:", e);
-      showToast("Gagal menyimpan absen ke cloud.", "error");
-    }
-  };
-
-  // Fungsi Pemulihan Otomatis Pertanyaan dari Laporan Arsip Cloud Berdasarkan Tanggal
-  const handleRestoreQuestionsFromHistory = () => {
-    if (!historyReports || historyReports.length === 0) {
-      showToast("Belum ada riwayat laporan di Arsip Cloud untuk dipulihkan.", "error");
-      return;
-    }
-
-    const filteredPool = selectedRestoreDate
-      ? historyReports.filter(r => r.headers?.tanggal === selectedRestoreDate)
-      : historyReports;
-
-    if (filteredPool.length === 0) {
-      showToast(`Tidak ditemukan laporan pada tanggal ${selectedRestoreDate}.`, "error");
-      return;
-    }
-
-    const restoredQuestions = { ...questions };
-    const restoredCategories = { ...formCategories };
-    let restoredCount = 0;
-
-    ['opening_lobi', 'closing_lobi', 'opening_kitchen', 'closing_kitchen'].forEach((formKey) => {
-      // Cari laporan untuk masing-masing tipe form pada tanggal terpilih (atau terbaru jika 'Semua Tanggal')
-      const targetReport = filteredPool.find(r => r.formType === formKey && r.checklistData);
-      if (targetReport && targetReport.checklistData) {
-        const entries = Object.entries(targetReport.checklistData);
-        if (entries.length > 0) {
-          const extractedList = entries.map(([qId, ans], idx) => {
-            const existingItem = (restoredQuestions[formKey] || []).find(item => item.id === qId);
-            return {
-              id: qId,
-              text: ans.questionText || (existingItem ? existingItem.text : `Pertanyaan #${idx + 1}`),
-              category: ans.category || (existingItem ? existingItem.category : 'General'),
-              requirePhoto: ans.photo ? true : (existingItem ? existingItem.requirePhoto : false),
-              requireNoteOnNotOk: true,
-              isActive: true
-            };
-          });
-          restoredQuestions[formKey] = extractedList;
-          
-          const uniqueCats = [...new Set(extractedList.map(q => q.category))];
-          if (uniqueCats.length > 0) {
-            restoredCategories[formKey] = [...new Set([...(restoredCategories[formKey] || []), ...uniqueCats])];
+  const handleBulkDeleteReports = () => {
+    if (!isAdminLoggedIn || selectedReportIds.length === 0) return;
+    setConfirmDialog({
+      message: `Yakin ingin menghapus permanen ${selectedReportIds.length} laporan yang dipilih dari Cloud?`,
+      onConfirm: async () => {
+        try {
+          if (db) {
+            await Promise.all(
+              selectedReportIds.map(id => deleteDoc(doc(db, "wss_sop_reports", id)))
+            );
+            showToast(`${selectedReportIds.length} laporan berhasil dihapus sekaligus dari Cloud!`);
+            setSelectedReportIds([]);
           }
-          restoredCount++;
+        } catch (e) {
+          console.error("Gagal hapus massal laporan:", e);
+          showToast("Sebagian atau seluruh laporan gagal dihapus.", "error");
         }
+        setConfirmDialog(null);
       }
     });
+  };
 
-    if (restoredCount > 0) {
-      setQuestions(restoredQuestions);
-      setFormCategories(restoredCategories);
-      updateCloudMasterConfig(restoredQuestions, restoredCategories);
-      showToast(`Berhasil memulihkan pertanyaan dari ${restoredCount} form (${selectedRestoreDate || 'Arsip Terbaru'})!`);
+  const toggleSelectReport = (firestoreId) => {
+    setSelectedReportIds(prev =>
+      prev.includes(firestoreId) ? prev.filter(id => id !== firestoreId) : [...prev, firestoreId]
+    );
+  };
+
+  const toggleSelectAllDisplayedReports = () => {
+    const ids = displayedHistoryReports.map(r => r.firestore_id).filter(Boolean);
+    const allSelected = ids.length > 0 && ids.every(id => selectedReportIds.includes(id));
+    if (allSelected) {
+      setSelectedReportIds(prev => prev.filter(id => !ids.includes(id)));
     } else {
-      showToast("Tidak ditemukan data pertanyaan khusus di dalam arsip tanggal tersebut.", "error");
+      setSelectedReportIds(prev => [...new Set([...prev, ...ids])]);
     }
   };
 
@@ -696,8 +783,9 @@ export default function App() {
       img.src = event.target.result;
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        const MAX_WIDTH = 400;
-        const MAX_HEIGHT = 400;
+        // Optimasi ukuran foto agar sinkronisasi upload & download 3x lebih cepat
+        const MAX_WIDTH = 320;
+        const MAX_HEIGHT = 320;
         let width = img.width;
         let height = img.height;
 
@@ -715,7 +803,7 @@ export default function App() {
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.5);
+        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.42);
         setChecklistData(prev => ({
           ...prev,
           [qId]: { ...(prev[qId] || {}), photo: compressedDataUrl }
@@ -757,19 +845,36 @@ export default function App() {
     submitLockRef.current = true;
     setIsSubmitting(true);
     try {
-      const formattedChecklist = {};
-      currentQList.forEach((q) => {
-        const ans = checklistData[q.id] || { status: 'OK', note: '', photo: '' };
-        formattedChecklist[q.id] = {
-          questionText: q.text,
-          category: q.category || 'General',
-          status: ans.status,
-          note: ans.note || '',
-          photo: ans.photo || ''
-        };
-      });
-
       const nowTs = Date.now();
+      const formattedChecklist = {};
+
+      // Upload foto ke Firebase Storage secara paralel (jika tersedia) agar dokumen Firestore sangat ringan & instan
+      await Promise.all(
+        currentQList.map(async (q) => {
+          const ans = checklistData[q.id] || { status: 'OK', note: '', photo: '' };
+          let finalPhotoUrl = ans.photo || '';
+
+          if (finalPhotoUrl && finalPhotoUrl.startsWith('data:image') && storage) {
+            try {
+              const fileRef = storageRef(storage, `sop_photos/${headers.tanggal}/${activeTab}_${q.id}_${nowTs}.jpg`);
+              await uploadString(fileRef, finalPhotoUrl, 'data_url');
+              finalPhotoUrl = await getDownloadURL(fileRef);
+            } catch (uploadErr) {
+              // Fallback tetap simpan Base64 terkompresi jika Storage Rules belum dibuka
+              console.warn("Storage fallback to inline compressed image:", uploadErr);
+            }
+          }
+
+          formattedChecklist[q.id] = {
+            questionText: q.text,
+            category: q.category || 'General',
+            status: ans.status,
+            note: ans.note || '',
+            photo: finalPhotoUrl
+          };
+        })
+      );
+
       const reportPayload = {
         formType: activeTab,
         formTitle: getFormTitle(activeTab),
@@ -786,7 +891,7 @@ export default function App() {
         await setDoc(doc(db, "wss_sop_reports", customReportId), reportPayload);
       }
 
-      showToast("Laporan berhasil disimpan & tersinkron real-time ke semua perangkat!");
+      showToast("Laporan langsung tersimpan & tersinkron ke seluruh perangkat!");
       setChecklistData({});
       setActiveTab('dashboard');
     } catch (e) {
@@ -817,6 +922,44 @@ export default function App() {
   const fohHistoryReports = historyReports.filter(r => r.formType?.includes('lobi'));
   const bohHistoryReports = historyReports.filter(r => r.formType?.includes('kitchen'));
   const displayedHistoryReports = historyTab === 'foh' ? fohHistoryReports : bohHistoryReports;
+
+  // Helper Data Kalender Bulanan
+  const getCalendarDays = () => {
+    const year = calendarMonth.getFullYear();
+    const month = calendarMonth.getMonth();
+    const firstDayOfMonth = new Date(year, month, 1).getDay(); // 0 = Minggu
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const cells = [];
+
+    for (let i = 0; i < firstDayOfMonth; i++) {
+      cells.push(null);
+    }
+    for (let day = 1; day <= daysInMonth; day++) {
+      const dateObj = new Date(year, month, day);
+      const dateStr = getLocalYYYYMMDD(dateObj);
+      const dayReports = historyReports.filter(r => r.headers?.tanggal === dateStr);
+      const hasFohOpen = dayReports.some(r => r.formType === 'opening_lobi');
+      const hasFohClose = dayReports.some(r => r.formType === 'closing_lobi');
+      const hasBohOpen = dayReports.some(r => r.formType === 'opening_kitchen');
+      const hasBohClose = dayReports.some(r => r.formType === 'closing_kitchen');
+      const completedCount = [hasFohOpen, hasFohClose, hasBohOpen, hasBohClose].filter(Boolean).length;
+
+      cells.push({
+        day,
+        dateStr,
+        dayReports,
+        hasFohOpen,
+        hasFohClose,
+        hasBohOpen,
+        hasBohClose,
+        completedCount
+      });
+    }
+    return cells;
+  };
+
+  const calendarCells = getCalendarDays();
+  const selectedCalendarReports = historyReports.filter(r => r.headers?.tanggal === selectedCalendarDate);
 
   // Analisis Tanggal yang Belum Diinput (3 hari terakhir) - Spesifik Opening/Closing
   const getMissingDaysSummary = () => {
@@ -963,8 +1106,8 @@ export default function App() {
         {activeTab === 'dashboard' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             
-            {/* TANGGAL & INFORMASI HARI INI */}
-            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '16px 20px', borderRadius: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            {/* 1. BARIS TANGGAL & INFORMASI HARI INI */}
+            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '14px 20px', borderRadius: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <Calendar size={18} style={{ color: '#fbbf24' }} />
                 <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#cbd5e1' }}>Tanggal Operasional Hari Ini:</span>
@@ -974,117 +1117,11 @@ export default function App() {
               </span>
             </div>
 
-            {/* DASHBOARD REKAP KETERLAMBATAN (3 HARI TERAKHIR - OPENING/CLOSING) */}
-            {missingDays.length > 0 && (
-              <div style={{ backgroundColor: '#1e293b', border: '1px solid #b91c1c', borderRadius: '20px', padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px', boxShadow: '0 10px 25px rgba(185, 28, 28, 0.2)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', borderBottom: '1px solid #334155', paddingBottom: '10px' }}>
-                  <div style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', padding: '8px', borderRadius: '10px', color: '#f87171' }}>
-                    <AlertTriangle size={20} />
-                  </div>
-                  <div>
-                    <h3 style={{ fontSize: '14px', fontWeight: 900, color: '#fca5a5', margin: 0 }}>Rekap Keterlambatan (3 Hari Terakhir)</h3>
-                    <p style={{ fontSize: '11px', color: '#cbd5e1', margin: '2px 0 0 0' }}>Daftar shift checklist yang belum diinput:</p>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {missingDays.map((miss, idx) => (
-                    <div key={idx} style={{ backgroundColor: '#0f172a', padding: '12px 14px', borderRadius: '12px', border: '1px solid #334155', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '12px' }}>
-                      <span style={{ color: '#ffffff', fontWeight: 'bold' }}>{miss.formattedDate}</span>
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                        {miss.missingFohOpen && <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#fca5a5', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>FOH Opening</span>}
-                        {miss.missingFohClose && <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#fca5a5', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>FOH Closing</span>}
-                        {miss.missingBohOpen && <span style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>BOH Opening</span>}
-                        {miss.missingBohClose && <span style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>BOH Closing</span>}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div style={{ background: 'linear-gradient(135deg, #7f1d1d, #0f172a, #78350f)', padding: '28px', borderRadius: '20px', border: '1px solid rgba(220, 38, 38, 0.4)', boxShadow: '0 10px 30px rgba(0,0,0,0.3)', position: 'relative', overflow: 'hidden' }}>
-              {(companyBackground || companyLogo) && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    right: '20px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    width: '180px',
-                    height: '180px',
-                    backgroundImage: `url(${companyBackground || companyLogo})`,
-                    backgroundSize: 'contain',
-                    backgroundPosition: 'center',
-                    backgroundRepeat: 'no-repeat',
-                    opacity: 0.22,
-                    pointerEvents: 'none',
-                    zIndex: 1
-                  }}
-                />
-              )}
-              <div style={{ position: 'relative', zIndex: 10, maxWidth: '650px' }}>
-                <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.3)', color: '#fca5a5', border: '1px solid rgba(220, 38, 38, 0.4)', fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', padding: '4px 12px', borderRadius: '20px', display: 'inline-block', marginBottom: '12px' }}>
-                  Operational Control Center
-                </span>
-                <h2 style={{ fontSize: '22px', fontWeight: 900, color: '#ffffff', margin: '0 0 8px 0' }}>Selamat Datang di Portal SOP Warung Sambal Samuda</h2>
-                <p style={{ fontSize: '13px', color: '#cbd5e1', lineHeight: '1.6', margin: '0 0 20px 0' }}>
-                  Absensi karyawan wajib diisi sebelum mengakses form FOH. Form BOH dapat diakses secara langsung. Semua data tersinkronisasi real-time ke cloud.
-                </p>
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                  <button 
-                    onClick={() => setActiveTab('foh')}
-                    style={{ backgroundColor: '#dc2626', color: '#ffffff', border: 'none', padding: '10px 20px', borderRadius: '12px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
-                  >
-                    <Building2 size={16} /> Buka Form FOH
-                  </button>
-                  <button 
-                    onClick={() => setActiveTab('boh')}
-                    style={{ backgroundColor: '#1e293b', color: '#ffffff', border: '1px solid #475569', padding: '10px 20px', borderRadius: '12px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
-                  >
-                    <UtensilsCrossed size={16} /> Buka Form BOH
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px' }}>
-              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <p style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 'bold', textTransform: 'uppercase', margin: '0 0 4px 0' }}>Total Laporan Cloud</p>
-                  <h3 style={{ fontSize: '24px', fontWeight: 900, color: '#ffffff', margin: 0 }}>{totalReportsCount}</h3>
-                </div>
-                <div style={{ width: '48px', height: '48px', borderRadius: '14px', backgroundColor: 'rgba(220, 38, 38, 0.1)', border: '1px solid rgba(220, 38, 38, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#f87171' }}>
-                  <FileText size={22} />
-                </div>
-              </div>
-
-              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <p style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 'bold', textTransform: 'uppercase', margin: '0 0 4px 0' }}>Laporan FOH</p>
-                  <h3 style={{ fontSize: '24px', fontWeight: 900, color: '#ffffff', margin: 0 }}>{fohCount}</h3>
-                </div>
-                <div style={{ width: '48px', height: '48px', borderRadius: '14px', backgroundColor: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fbbf24' }}>
-                  <Building2 size={22} />
-                </div>
-              </div>
-
-              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <p style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 'bold', textTransform: 'uppercase', margin: '0 0 4px 0' }}>Laporan BOH</p>
-                  <h3 style={{ fontSize: '24px', fontWeight: 900, color: '#ffffff', margin: 0 }}>{bohCount}</h3>
-                </div>
-                <div style={{ width: '48px', height: '48px', borderRadius: '14px', backgroundColor: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#34d399' }}>
-                  <UtensilsCrossed size={22} />
-                </div>
-              </div>
-            </div>
-
-            {/* ABSENSI KARYAWAN */}
-            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+            {/* 2. DAFTAR KEHADIRAN KARYAWAN (DIPINDAHKAN KE ATAS AGAR MUDAH DIAKSES) */}
+            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '18px', boxShadow: '0 8px 24px rgba(0,0,0,0.25)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #334155', paddingBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
                 <div>
-                  <span style={{ fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#fbbf24', padding: '3px 10px', borderRadius: '20px', border: '1px solid rgba(245, 158, 11, 0.3)' }}>Wajib untuk FOH</span>
+                  <span style={{ fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#fbbf24', padding: '3px 10px', borderRadius: '20px', border: '1px solid rgba(245, 158, 11, 0.3)' }}>Langkah 1 • Wajib untuk FOH</span>
                   <h3 style={{ fontSize: '16px', fontWeight: 900, color: '#ffffff', margin: '6px 0 0 0', display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <Users size={18} style={{ color: '#fbbf24' }} /> Daftar Kehadiran Karyawan Hari Ini
                   </h3>
@@ -1093,8 +1130,8 @@ export default function App() {
               </div>
 
               {attendance.isSubmitted ? (
-                <div style={{ backgroundColor: 'rgba(6, 95, 70, 0.3)', border: '1px solid rgba(16, 185, 129, 0.4)', padding: '20px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ backgroundColor: 'rgba(6, 95, 70, 0.3)', border: '1px solid rgba(16, 185, 129, 0.4)', padding: '18px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#34d399', fontWeight: 'bold', fontSize: '13px' }}>
                       <CheckCircle2 size={18} /> Kehadiran Karyawan Telah Disimpan di Cloud (Form FOH Terbuka)
                     </div>
@@ -1114,39 +1151,44 @@ export default function App() {
                     </button>
                   </div>
                   
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px', fontSize: '12px' }}>
-                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
-                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Hadir</span>
-                      <strong style={{ color: '#ffffff', fontSize: '14px' }}>{attendance.hadirCount} Orang</strong>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '10px', fontSize: '12px' }}>
+                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155', textAlign: 'center' }}>
+                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '4px', fontSize: '11px' }}>Hadir</span>
+                      <strong style={{ color: '#34d399', fontSize: '16px' }}>{attendance.hadirCount} Orang</strong>
                     </div>
-                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
-                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Sakit</span>
-                      <strong style={{ color: '#fbbf24', fontSize: '14px' }}>{(attendance.sakitList || []).filter(Boolean).length} Orang</strong>
+                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155', textAlign: 'center' }}>
+                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '4px', fontSize: '11px' }}>Sakit</span>
+                      <strong style={{ color: '#fbbf24', fontSize: '16px' }}>{(attendance.sakitList || []).filter(Boolean).length} Orang</strong>
                     </div>
-                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
-                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Izin</span>
-                      <strong style={{ color: '#38bdf8', fontSize: '14px' }}>{(attendance.izinList || []).filter(Boolean).length} Orang</strong>
+                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155', textAlign: 'center' }}>
+                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '4px', fontSize: '11px' }}>Izin</span>
+                      <strong style={{ color: '#38bdf8', fontSize: '16px' }}>{(attendance.izinList || []).filter(Boolean).length} Orang</strong>
                     </div>
-                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155' }}>
-                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Alpha</span>
-                      <strong style={{ color: '#f87171', fontSize: '14px' }}>{(attendance.alphaList || []).filter(Boolean).length} Orang</strong>
+                    <div style={{ backgroundColor: '#0f172a', padding: '12px', borderRadius: '12px', border: '1px solid #334155', textAlign: 'center' }}>
+                      <span style={{ color: '#94a3b8', display: 'block', marginBottom: '4px', fontSize: '11px' }}>Alpha</span>
+                      <strong style={{ color: '#f87171', fontSize: '16px' }}>{(attendance.alphaList || []).filter(Boolean).length} Orang</strong>
                     </div>
                   </div>
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', backgroundColor: '#0f172a', padding: '20px', borderRadius: '16px', border: '1px solid #334155' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: '#cbd5e1', marginBottom: '8px' }}>Jumlah Karyawan Hadir (Masuk Kerja):</label>
-                    <input 
-                      type="number"
-                      placeholder="Contoh: 10"
-                      value={attendance.hadirCount}
-                      onChange={(e) => setAttendance({ ...attendance, hadirCount: e.target.value })}
-                      style={{ width: '100%', maxWidth: '220px', backgroundColor: '#1e293b', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', outline: 'none' }}
-                    />
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: '#cbd5e1', marginBottom: '6px' }}>Jumlah Karyawan Hadir (Masuk Kerja):</label>
+                      <input 
+                        type="number"
+                        placeholder="Contoh: 10"
+                        value={attendance.hadirCount}
+                        onChange={(e) => setAttendance({ ...attendance, hadirCount: e.target.value })}
+                        style={{ width: '200px', backgroundColor: '#1e293b', border: '1px solid #475569', color: '#fff', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', outline: 'none' }}
+                      />
+                    </div>
+                    <span style={{ fontSize: '11px', color: '#94a3b8', maxWidth: '380px', lineHeight: '1.5' }}>
+                      * Isi jumlah karyawan masuk & daftar yang tidak hadir di bawah, lalu klik tombol simpan untuk membuka akses checklist FOH.
+                    </span>
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', paddingTop: '12px', borderTop: '1px solid #334155' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', paddingTop: '14px', borderTop: '1px solid #334155' }}>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                         <label style={{ fontSize: '12px', fontWeight: 'bold', color: '#fbbf24' }}>Karyawan Sakit:</label>
@@ -1226,7 +1268,7 @@ export default function App() {
                   <button 
                     type="button"
                     onClick={handleSaveAttendance}
-                    style={{ backgroundColor: '#fbbf24', color: '#0f172a', border: 'none', padding: '12px', borderRadius: '14px', fontWeight: 900, fontSize: '12px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(251, 191, 36, 0.3)', marginTop: '8px' }}
+                    style={{ backgroundColor: '#fbbf24', color: '#0f172a', border: 'none', padding: '13px', borderRadius: '14px', fontWeight: 900, fontSize: '12px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(251, 191, 36, 0.3)', marginTop: '4px' }}
                   >
                     Simpan Kehadiran Karyawan (Buka Akses FOH)
                   </button>
@@ -1234,50 +1276,325 @@ export default function App() {
               )}
             </div>
 
-            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px' }}>
-              <h3 style={{ fontSize: '12px', fontWeight: 900, textTransform: 'uppercase', color: '#cbd5e1', margin: '0 0 16px 0', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Calendar size={16} style={{ color: '#34d399' }} /> Ringkasan Laporan Hari Ini ({todayDateStr})
-              </h3>
-              {todayReports.length === 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <div style={{ backgroundColor: 'rgba(220, 38, 38, 0.15)', border: '1px solid rgba(220, 38, 38, 0.4)', padding: '18px 20px', borderRadius: '16px', display: 'flex', alignItems: 'center', gap: '14px' }}>
-                    <div style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', padding: '10px', borderRadius: '12px', color: '#f87171' }}>
-                      <AlertTriangle size={24} />
+            {/* 3. BANNER AKSES CEPAT FORM FOH & BOH */}
+            <div style={{ background: 'linear-gradient(135deg, #7f1d1d, #0f172a, #78350f)', padding: '24px 28px', borderRadius: '20px', border: '1px solid rgba(220, 38, 38, 0.4)', boxShadow: '0 10px 30px rgba(0,0,0,0.3)', position: 'relative', overflow: 'hidden' }}>
+              {(companyBackground || companyLogo) && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    right: '20px',
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: '160px',
+                    height: '160px',
+                    backgroundImage: `url(${companyBackground || companyLogo})`,
+                    backgroundSize: 'contain',
+                    backgroundPosition: 'center',
+                    backgroundRepeat: 'no-repeat',
+                    opacity: 0.22,
+                    pointerEvents: 'none',
+                    zIndex: 1
+                  }}
+                />
+              )}
+              <div style={{ position: 'relative', zIndex: 10, maxWidth: '650px' }}>
+                <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.3)', color: '#fca5a5', border: '1px solid rgba(220, 38, 38, 0.4)', fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', padding: '4px 12px', borderRadius: '20px', display: 'inline-block', marginBottom: '10px' }}>
+                  Langkah 2 • Operational Control Center
+                </span>
+                <h2 style={{ fontSize: '20px', fontWeight: 900, color: '#ffffff', margin: '0 0 6px 0' }}>Portal SOP Warung Sambal Samuda</h2>
+                <p style={{ fontSize: '12px', color: '#cbd5e1', lineHeight: '1.6', margin: '0 0 18px 0' }}>
+                  Pilih divisi di bawah ini untuk memulai pengisian checklist harian. Semua data tersinkronisasi secara real-time ke seluruh perangkat.
+                </p>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <button 
+                    onClick={() => setActiveTab('foh')}
+                    style={{ backgroundColor: '#dc2626', color: '#ffffff', border: 'none', padding: '11px 20px', borderRadius: '12px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
+                  >
+                    <Building2 size={16} /> Buka Form FOH
+                  </button>
+                  <button 
+                    onClick={() => setActiveTab('boh')}
+                    style={{ backgroundColor: '#1e293b', color: '#ffffff', border: '1px solid #475569', padding: '11px 20px', borderRadius: '12px', fontWeight: 'bold', fontSize: '12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
+                  >
+                    <UtensilsCrossed size={16} /> Buka Form BOH
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 4. RINGKASAN LAPORAN HARI INI & PERINGATAN KETERLAMBATAN (GRID 2 KOLOM RAPI) */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px', alignItems: 'start' }}>
+              
+              {/* KOLOM KIRI: RINGKASAN LAPORAN HARI INI */}
+              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '22px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <h3 style={{ fontSize: '13px', fontWeight: 900, textTransform: 'uppercase', color: '#cbd5e1', margin: 0, display: 'flex', alignItems: 'center', gap: '8px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
+                  <Calendar size={16} style={{ color: '#34d399' }} /> Laporan Masuk Hari Ini ({todayDateStr})
+                </h3>
+                {todayReports.length === 0 ? (
+                  <div style={{ backgroundColor: 'rgba(220, 38, 38, 0.12)', border: '1px solid rgba(220, 38, 38, 0.35)', padding: '16px', borderRadius: '14px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+                    <div style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', padding: '8px', borderRadius: '10px', color: '#f87171', flexShrink: 0 }}>
+                      <AlertTriangle size={20} />
                     </div>
                     <div>
-                      <h4 style={{ margin: '0 0 4px 0', fontSize: '14px', fontWeight: 900, color: '#fca5a5' }}>Belum Ada Checklist Hari Ini!</h4>
-                      <p style={{ margin: 0, fontSize: '12px', color: '#cbd5e1', lineHeight: '1.4' }}>
-                        Hari ini belum ada satupun form checklist FOH atau BOH yang diinput ke server cloud. Mohon segera lakukan pemeriksaan SOP operasional.
+                      <h4 style={{ margin: '0 0 4px 0', fontSize: '13px', fontWeight: 900, color: '#fca5a5' }}>Belum Ada Checklist Hari Ini!</h4>
+                      <p style={{ margin: 0, fontSize: '11px', color: '#cbd5e1', lineHeight: '1.5' }}>
+                        Belum ada form checklist FOH atau BOH yang diinput hari ini. Segera lakukan pemeriksaan SOP operasional.
                       </p>
                     </div>
                   </div>
-                  <div style={{ textAlign: 'center', padding: '16px 0', color: '#64748b', fontSize: '12px', fontStyle: 'italic', backgroundColor: '#0f172a', borderRadius: '14px', border: '1px dashed #334155' }}>
-                    Status: Menunggu pengisian laporan checklist operasional harian.
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {todayReports.map((rep, idx) => (
+                      <div key={idx} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '12px 16px', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', fontSize: '12px' }}>
+                        <div>
+                          <strong style={{ color: '#ffffff', display: 'block', marginBottom: '2px', fontSize: '13px' }}>{rep.formTitle}</strong>
+                          <span style={{ color: '#94a3b8', fontSize: '11px' }}>PIC: <strong style={{ color: '#cbd5e1' }}>{rep.headers?.diisiOleh}</strong></span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span style={{ backgroundColor: 'rgba(16, 185, 129, 0.2)', color: '#34d399', fontSize: '10px', fontWeight: 'bold', padding: '4px 8px', borderRadius: '8px', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
+                            ✓ Selesai
+                          </span>
+                          <button 
+                            onClick={() => setSelectedReport(rep)}
+                            style={{ backgroundColor: '#334155', color: '#f8fafc', border: '1px solid #475569', padding: '6px 12px', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer', fontSize: '11px' }}
+                          >
+                            Detail
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* KOLOM KANAN: REKAP KETERLAMBATAN 3 HARI TERAKHIR */}
+              <div style={{ backgroundColor: '#1e293b', border: missingDays.length > 0 ? '1px solid #b91c1c' : '1px solid #334155', borderRadius: '20px', padding: '22px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
+                  <AlertTriangle size={18} style={{ color: missingDays.length > 0 ? '#f87171' : '#34d399' }} />
+                  <div>
+                    <h3 style={{ fontSize: '13px', fontWeight: 900, textTransform: 'uppercase', color: missingDays.length > 0 ? '#fca5a5' : '#34d399', margin: 0 }}>
+                      Rekap Keterlambatan (3 Hari Terakhir)
+                    </h3>
                   </div>
                 </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  {todayReports.map((rep, idx) => (
-                    <div key={idx} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '14px 18px', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
-                      <div>
-                        <strong style={{ color: '#ffffff', display: 'block', marginBottom: '3px', fontSize: '13px' }}>{rep.formTitle}</strong>
-                        <span style={{ color: '#94a3b8' }}>PIC: <strong style={{ color: '#cbd5e1' }}>{rep.headers?.diisiOleh}</strong></span>
+
+                {missingDays.length === 0 ? (
+                  <div style={{ backgroundColor: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '14px', borderRadius: '14px', color: '#34d399', fontSize: '12px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <CheckCircle2 size={18} /> Lengkap! Tidak ada jadwal checklist yang terlewat dalam 3 hari terakhir.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {missingDays.map((miss, idx) => (
+                      <div key={idx} style={{ backgroundColor: '#0f172a', padding: '12px 14px', borderRadius: '12px', border: '1px solid #334155', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '12px' }}>
+                        <span style={{ color: '#ffffff', fontWeight: 'bold' }}>{miss.formattedDate}</span>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          {miss.missingFohOpen && <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#fca5a5', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>FOH Opening</span>}
+                          {miss.missingFohClose && <span style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#fca5a5', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>FOH Closing</span>}
+                          {miss.missingBohOpen && <span style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>BOH Opening</span>}
+                          {miss.missingBohClose && <span style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', padding: '3px 8px', borderRadius: '6px', fontSize: '10px', fontWeight: 'bold' }}>BOH Closing</span>}
+                        </div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                        <span style={{ backgroundColor: 'rgba(16, 185, 129, 0.2)', color: '#34d399', fontSize: '11px', fontWeight: 'bold', padding: '4px 10px', borderRadius: '10px', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
-                          ✓ Selesai
+                    ))}
+                  </div>
+                )}
+              </div>
+
+            </div>
+
+            {/* 5. STATISTIK RINGKAS CLOUD */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px' }}>
+              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '18px 20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <p style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 'bold', textTransform: 'uppercase', margin: '0 0 4px 0' }}>Total Laporan Cloud</p>
+                  <h3 style={{ fontSize: '24px', fontWeight: 900, color: '#ffffff', margin: 0 }}>{totalReportsCount}</h3>
+                </div>
+                <div style={{ width: '44px', height: '44px', borderRadius: '14px', backgroundColor: 'rgba(220, 38, 38, 0.1)', border: '1px solid rgba(220, 38, 38, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#f87171' }}>
+                  <FileText size={20} />
+                </div>
+              </div>
+
+              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '18px 20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <p style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 'bold', textTransform: 'uppercase', margin: '0 0 4px 0' }}>Laporan FOH</p>
+                  <h3 style={{ fontSize: '24px', fontWeight: 900, color: '#ffffff', margin: 0 }}>{fohCount}</h3>
+                </div>
+                <div style={{ width: '44px', height: '44px', borderRadius: '14px', backgroundColor: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fbbf24' }}>
+                  <Building2 size={20} />
+                </div>
+              </div>
+
+              <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '18px 20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <p style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 'bold', textTransform: 'uppercase', margin: '0 0 4px 0' }}>Laporan BOH</p>
+                  <h3 style={{ fontSize: '24px', fontWeight: 900, color: '#ffffff', margin: 0 }}>{bohCount}</h3>
+                </div>
+                <div style={{ width: '44px', height: '44px', borderRadius: '14px', backgroundColor: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#34d399' }}>
+                  <UtensilsCrossed size={20} />
+                </div>
+              </div>
+            </div>
+
+            {/* 6. KALENDER HASIL CHECKLIST KESELURUHAN */}
+            <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', borderBottom: '1px solid #334155', paddingBottom: '14px' }}>
+                <div>
+                  <span style={{ fontSize: '10px', fontWeight: 900, textTransform: 'uppercase', backgroundColor: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', padding: '3px 10px', borderRadius: '20px', border: '1px solid rgba(56, 189, 248, 0.3)' }}>Monitoring Bulanan</span>
+                  <h3 style={{ fontSize: '16px', fontWeight: 900, color: '#ffffff', margin: '6px 0 0 0', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Calendar size={18} style={{ color: '#38bdf8' }} /> Kalender Hasil Checklist Keseluruhan
+                  </h3>
+                </div>
+
+                {/* Navigasi Bulan */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', backgroundColor: '#0f172a', padding: '6px 10px', borderRadius: '12px', border: '1px solid #334155' }}>
+                  <button
+                    type="button"
+                    onClick={() => setCalendarMonth(new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() - 1, 1))}
+                    style={{ backgroundColor: '#1e293b', color: '#f8fafc', border: '1px solid #475569', borderRadius: '8px', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                    title="Bulan Sebelumnya"
+                  >
+                    <ChevronLeft size={16} />
+                  </button>
+                  <span style={{ fontSize: '13px', fontWeight: 900, color: '#ffffff', minWidth: '135px', textAlign: 'center' }}>
+                    {calendarMonth.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCalendarMonth(new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 1))}
+                    style={{ backgroundColor: '#1e293b', color: '#f8fafc', border: '1px solid #475569', borderRadius: '8px', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                    title="Bulan Berikutnya"
+                  >
+                    <ChevronRight size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Legenda Status */}
+              <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', fontSize: '11px', color: '#cbd5e1' }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#10b981', display: 'inline-block' }} /> Lengkap (4/4 Shift)
+                </span>
+                <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#f59e0b', display: 'inline-block' }} /> Sebagian (1–3 Shift)
+                </span>
+                <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#ef4444', display: 'inline-block' }} /> Kosong / Terlewat
+                </span>
+              </div>
+
+              {/* Grid Kalender */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '6px' }}>
+                {['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'].map((dayName, i) => (
+                  <div key={dayName} style={{ textAlign: 'center', fontSize: '11px', fontWeight: 900, color: i === 0 ? '#f87171' : '#94a3b8', padding: '6px 0' }}>
+                    {dayName}
+                  </div>
+                ))}
+
+                {calendarCells.map((cell, idx) => {
+                  if (!cell) {
+                    return <div key={`empty_${idx}`} style={{ minHeight: '62px', backgroundColor: 'rgba(15, 23, 42, 0.35)', borderRadius: '12px' }} />;
+                  }
+
+                  const isSelected = selectedCalendarDate === cell.dateStr;
+                  const isToday = todayDateStr === cell.dateStr;
+                  const isFuture = cell.dateStr > todayDateStr;
+
+                  let statusBg = 'rgba(239, 68, 68, 0.12)';
+                  let statusBorder = '1px solid rgba(239, 68, 68, 0.35)';
+                  let badgeColor = '#f87171';
+
+                  if (isFuture) {
+                    statusBg = '#0f172a';
+                    statusBorder = '1px solid #334155';
+                    badgeColor = '#64748b';
+                  } else if (cell.completedCount === 4) {
+                    statusBg = 'rgba(16, 185, 129, 0.16)';
+                    statusBorder = '1px solid rgba(16, 185, 129, 0.45)';
+                    badgeColor = '#34d399';
+                  } else if (cell.completedCount > 0) {
+                    statusBg = 'rgba(245, 158, 11, 0.16)';
+                    statusBorder = '1px solid rgba(245, 158, 11, 0.45)';
+                    badgeColor = '#fbbf24';
+                  }
+
+                  return (
+                    <button
+                      key={cell.dateStr}
+                      type="button"
+                      onClick={() => setSelectedCalendarDate(cell.dateStr)}
+                      style={{
+                        minHeight: '64px',
+                        backgroundColor: statusBg,
+                        border: isSelected ? '2px solid #38bdf8' : statusBorder,
+                        borderRadius: '12px',
+                        padding: '6px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        cursor: 'pointer',
+                        position: 'relative',
+                        boxShadow: isSelected ? '0 0 0 2px rgba(56, 189, 248, 0.3)' : 'none'
+                      }}
+                    >
+                      <span style={{ fontSize: '12px', fontWeight: 900, color: isToday ? '#38bdf8' : '#ffffff' }}>
+                        {cell.day}
+                      </span>
+
+                      {!isFuture && (
+                        <span style={{ fontSize: '10px', fontWeight: 'bold', color: badgeColor }}>
+                          {cell.completedCount}/4
                         </span>
-                        <button 
+                      )}
+
+                      {/* Titik indikator per shift (FOH Open, FOH Close, BOH Open, BOH Close) */}
+                      <div style={{ display: 'flex', gap: '3px' }}>
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasFohOpen ? '#34d399' : '#334155' }} title="FOH Opening" />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasFohClose ? '#34d399' : '#334155' }} title="FOH Closing" />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasBohOpen ? '#34d399' : '#334155' }} title="BOH Opening" />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasBohClose ? '#34d399' : '#334155' }} title="BOH Closing" />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Detail Laporan Pada Tanggal Kalender Terpilih */}
+              <div style={{ backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: '16px', padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <strong style={{ fontSize: '13px', color: '#38bdf8' }}>
+                    Hasil Checklist Tanggal: {selectedCalendarDate}
+                  </strong>
+                  <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 'bold' }}>
+                    {selectedCalendarReports.length} Laporan Masuk
+                  </span>
+                </div>
+
+                {selectedCalendarReports.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: '12px', color: '#64748b', fontStyle: 'italic' }}>
+                    Belum ada laporan checklist yang diinput pada tanggal {selectedCalendarDate}.
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {selectedCalendarReports.map((rep, idx) => (
+                      <div key={rep.firestore_id || idx} style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '10px 14px', borderRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '12px' }}>
+                        <div>
+                          <strong style={{ color: '#ffffff', display: 'block' }}>{rep.formTitle}</strong>
+                          <span style={{ color: '#94a3b8', fontSize: '11px' }}>
+                            PIC: <strong style={{ color: '#cbd5e1' }}>{rep.headers?.diisiOleh}</strong> • Pemeriksa: <strong style={{ color: '#cbd5e1' }}>{rep.headers?.diperiksaOleh}</strong>
+                          </span>
+                        </div>
+                        <button
+                          type="button"
                           onClick={() => setSelectedReport(rep)}
-                          style={{ backgroundColor: '#334155', color: '#f8fafc', border: '1px solid #475569', padding: '6px 14px', borderRadius: '10px', fontWeight: 'bold', cursor: 'pointer', fontSize: '12px' }}
+                          style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '6px 14px', borderRadius: '10px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}
                         >
-                          Detail
+                          Lihat Hasil
                         </button>
                       </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
           </div>
@@ -1565,19 +1882,44 @@ export default function App() {
             <p style={{ fontSize: '12px', color: '#94a3b8', margin: 0 }}>Semua laporan dari seluruh perangkat tersimpan secara real-time di server cloud.</p>
 
             {/* Sub Tabs FOH / BOH untuk Arsip */}
-            <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
-              <button
-                onClick={() => setHistoryTab('foh')}
-                style={{ backgroundColor: historyTab === 'foh' ? '#dc2626' : '#0f172a', color: historyTab === 'foh' ? '#fff' : '#cbd5e1', border: '1px solid #334155', padding: '8px 16px', borderRadius: '12px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
-              >
-                <Building2 size={14} /> FOH Reports ({fohHistoryReports.length})
-              </button>
-              <button
-                onClick={() => setHistoryTab('boh')}
-                style={{ backgroundColor: historyTab === 'boh' ? '#dc2626' : '#0f172a', color: historyTab === 'boh' ? '#fff' : '#cbd5e1', border: '1px solid #334155', padding: '8px 16px', borderRadius: '12px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
-              >
-                <UtensilsCrossed size={14} /> BOH Reports ({bohHistoryReports.length})
-              </button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  onClick={() => setHistoryTab('foh')}
+                  style={{ backgroundColor: historyTab === 'foh' ? '#dc2626' : '#0f172a', color: historyTab === 'foh' ? '#fff' : '#cbd5e1', border: '1px solid #334155', padding: '8px 16px', borderRadius: '12px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <Building2 size={14} /> FOH Reports ({fohHistoryReports.length})
+                </button>
+                <button
+                  onClick={() => setHistoryTab('boh')}
+                  style={{ backgroundColor: historyTab === 'boh' ? '#dc2626' : '#0f172a', color: historyTab === 'boh' ? '#fff' : '#cbd5e1', border: '1px solid #334155', padding: '8px 16px', borderRadius: '12px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <UtensilsCrossed size={14} /> BOH Reports ({bohHistoryReports.length})
+                </button>
+              </div>
+
+              {/* Toolbar Pilih Banyak & Hapus Massal Laporan (Khusus Admin) */}
+              {isAdminLoggedIn && displayedHistoryReports.length > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', backgroundColor: '#0f172a', border: '1px solid #334155', padding: '7px 12px', borderRadius: '10px', fontSize: '11px', fontWeight: 'bold', color: '#cbd5e1', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={displayedHistoryReports.length > 0 && displayedHistoryReports.every(r => selectedReportIds.includes(r.firestore_id))}
+                      onChange={toggleSelectAllDisplayedReports}
+                    />
+                    Pilih Semua ({displayedHistoryReports.length})
+                  </label>
+                  {selectedReportIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleBulkDeleteReports}
+                      style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '7px 14px', borderRadius: '10px', fontSize: '11px', fontWeight: 900, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
+                    >
+                      <Trash2 size={14} /> Hapus Terpilih ({selectedReportIds.length})
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {displayedHistoryReports.length === 0 ? (
@@ -1586,45 +1928,59 @@ export default function App() {
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {displayedHistoryReports.map((rep, idx) => (
-                  <div key={rep.firestore_id || idx} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '16px 20px', borderRadius: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '6px', flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: '11px', fontWeight: 900, color: '#fca5a5', backgroundColor: 'rgba(220, 38, 38, 0.2)', padding: '3px 10px', borderRadius: '10px', border: '1px solid rgba(220, 38, 38, 0.3)' }}>
-                          {rep.formTitle}
-                        </span>
-                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>{rep.timestamp_readable}</span>
-                        {rep.isPendingSync ? (
-                          <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(245, 158, 11, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>⏳ Menunggu Sinyal Sync</span>
-                        ) : (
-                          <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#34d399', backgroundColor: 'rgba(16, 185, 129, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>☁️ Tersinkron</span>
+                {displayedHistoryReports.map((rep, idx) => {
+                  const isChecked = selectedReportIds.includes(rep.firestore_id);
+                  return (
+                    <div key={rep.firestore_id || idx} style={{ backgroundColor: isChecked ? 'rgba(220, 38, 38, 0.12)' : '#0f172a', border: isChecked ? '1px solid #f87171' : '1px solid #334155', padding: '16px 20px', borderRadius: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px', transition: 'all 0.15s' }}>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: 1 }}>
+                        {isAdminLoggedIn && (
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleSelectReport(rep.firestore_id)}
+                            style={{ marginTop: '4px', width: '16px', height: '16px', cursor: 'pointer', accentColor: '#dc2626' }}
+                            title="Pilih laporan ini"
+                          />
+                        )}
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '6px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '11px', fontWeight: 900, color: '#fca5a5', backgroundColor: 'rgba(220, 38, 38, 0.2)', padding: '3px 10px', borderRadius: '10px', border: '1px solid rgba(220, 38, 38, 0.3)' }}>
+                              {rep.formTitle}
+                            </span>
+                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>{rep.timestamp_readable}</span>
+                            {rep.isPendingSync ? (
+                              <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(245, 158, 11, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>⏳ Menunggu Sinyal Sync</span>
+                            ) : (
+                              <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#34d399', backgroundColor: 'rgba(16, 185, 129, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>☁️ Tersinkron</span>
+                            )}
+                          </div>
+                          <p style={{ fontSize: '12px', color: '#cbd5e1', margin: 0 }}>
+                            Petugas: <strong style={{ color: '#ffffff' }}>{rep.headers?.diisiOleh}</strong> | Pemeriksa: <strong style={{ color: '#ffffff' }}>{rep.headers?.diperiksaOleh}</strong>
+                          </p>
+                        </div>
+                      </div>
+                      
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <button 
+                          onClick={() => setSelectedReport(rep)}
+                          style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '8px 16px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
+                        >
+                          Lihat Detail
+                        </button>
+
+                        {isAdminLoggedIn && (
+                          <button 
+                            onClick={() => handleDeleteReportFromCloud(rep.firestore_id)}
+                            style={{ backgroundColor: 'rgba(248, 113, 113, 0.2)', color: '#fca5a5', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '8px 10px', borderRadius: '10px', cursor: 'pointer' }}
+                            title="Hapus dari database cloud"
+                          >
+                            <Trash2 size={16} />
+                          </button>
                         )}
                       </div>
-                      <p style={{ fontSize: '12px', color: '#cbd5e1', margin: 0 }}>
-                        Petugas: <strong style={{ color: '#ffffff' }}>{rep.headers?.diisiOleh}</strong> | Pemeriksa: <strong style={{ color: '#ffffff' }}>{rep.headers?.diperiksaOleh}</strong>
-                      </p>
                     </div>
-                    
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <button 
-                        onClick={() => setSelectedReport(rep)}
-                        style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '8px 16px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
-                      >
-                        Lihat Detail
-                      </button>
-
-                      {isAdminLoggedIn && (
-                        <button 
-                          onClick={() => handleDeleteReportFromCloud(rep.firestore_id)}
-                          style={{ backgroundColor: 'rgba(248, 113, 113, 0.2)', color: '#fca5a5', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '8px 10px', borderRadius: '10px', cursor: 'pointer' }}
-                          title="Hapus dari database cloud"
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1790,6 +2146,7 @@ export default function App() {
                     onClick={() => {
                       setSelectedEditorTab(f.id);
                       setEditingQuestionId(null);
+                      setSelectedQuestionIds([]);
                       setNewQText('');
                       const cats = formCategories[f.id] || ['General'];
                       setNewQCategory(cats[0]);
@@ -1833,6 +2190,25 @@ export default function App() {
                     ))}
                   </select>
                 </div>
+
+                {/* Tambah Kategori Area Baru */}
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    placeholder="Atau buat kategori area baru (misal: Gudang)..."
+                    value={newCategoryInput}
+                    onChange={(e) => setNewCategoryInput(e.target.value)}
+                    style={{ flex: 1, minWidth: '180px', backgroundColor: '#1e293b', border: '1px solid #334155', color: '#cbd5e1', borderRadius: '10px', padding: '8px 12px', fontSize: '11px', outline: 'none' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCategory}
+                    style={{ backgroundColor: '#334155', color: '#fbbf24', border: '1px solid #475569', padding: '8px 14px', borderRadius: '10px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}
+                  >
+                    + Tambah Kategori
+                  </button>
+                </div>
+
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#cbd5e1', cursor: 'pointer' }}>
                     <input
@@ -1846,7 +2222,7 @@ export default function App() {
                     {editingQuestionId && (
                       <button
                         type="button"
-                        onClick={() => { setEditingQuestionId(null); setNewQText(''); }}
+                        onClick={() => { setEditingQuestionId(null); setNewQText(''); setNewQRequirePhoto(false); }}
                         style={{ backgroundColor: '#334155', color: '#fff', border: 'none', padding: '8px 16px', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}
                       >
                         Batal
@@ -1863,49 +2239,87 @@ export default function App() {
               </form>
 
               {/* Daftar Pertanyaan Aktif */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <h4 style={{ margin: '0 0 6px 0', fontSize: '13px', fontWeight: 'bold', color: '#cbd5e1' }}>
-                  Daftar Pertanyaan Aktif ({(questions[selectedEditorTab] || []).length} Item):
-                </h4>
-                {(questions[selectedEditorTab] || []).map((q, idx) => (
-                  <div key={q.id} style={{ backgroundColor: '#0f172a', padding: '12px 16px', borderRadius: '12px', border: '1px solid #334155', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                    <div style={{ flex: 1 }}>
-                      <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '2px 8px', borderRadius: '6px', marginRight: '8px' }}>
-                        {q.category}
-                      </span>
-                      {q.requirePhoto && (
-                        <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#f87171', backgroundColor: 'rgba(220, 38, 38, 0.15)', padding: '2px 8px', borderRadius: '6px', marginRight: '8px' }}>
-                          Wajib Foto
-                        </span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '4px' }}>
+                  <h4 style={{ margin: 0, fontSize: '13px', fontWeight: 'bold', color: '#cbd5e1' }}>
+                    Daftar Pertanyaan Aktif ({(questions[selectedEditorTab] || []).length} Item):
+                  </h4>
+
+                  {(questions[selectedEditorTab] || []).length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', backgroundColor: '#0f172a', border: '1px solid #334155', padding: '6px 12px', borderRadius: '10px', fontSize: '11px', fontWeight: 'bold', color: '#cbd5e1', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={(questions[selectedEditorTab] || []).length > 0 && selectedQuestionIds.length === (questions[selectedEditorTab] || []).length}
+                          onChange={toggleSelectAllQuestions}
+                        />
+                        Pilih Semua ({(questions[selectedEditorTab] || []).length})
+                      </label>
+
+                      {selectedQuestionIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleBulkDeleteQuestions}
+                          style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', padding: '7px 14px', borderRadius: '10px', fontSize: '11px', fontWeight: 900, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', boxShadow: '0 4px 12px rgba(220,38,38,0.3)' }}
+                        >
+                          <Trash2 size={14} /> Hapus Terpilih ({selectedQuestionIds.length})
+                        </button>
                       )}
-                      <p style={{ margin: '6px 0 0 0', fontSize: '13px', fontWeight: 'bold', color: '#ffffff' }}>
-                        {idx + 1}. {q.text}
-                      </p>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <button onClick={() => handleMoveQuestion(idx, 'up')} style={{ backgroundColor: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', padding: '6px', borderRadius: '8px', cursor: 'pointer' }} title="Geser Atas"><ArrowUp size={14} /></button>
-                      <button onClick={() => handleMoveQuestion(idx, 'down')} style={{ backgroundColor: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', padding: '6px', borderRadius: '8px', cursor: 'pointer' }} title="Geser Bawah"><ArrowDown size={14} /></button>
-                      <button
-                        onClick={() => {
-                          setEditingQuestionId(q.id);
-                          setNewQText(q.text);
-                          setNewQCategory(q.category);
-                          setNewQRequirePhoto(q.requirePhoto);
-                        }}
-                        style={{ backgroundColor: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', border: '1px solid rgba(56, 189, 248, 0.3)', padding: '6px 10px', borderRadius: '8px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold' }}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        onClick={() => handleDeleteQuestion(q.id)}
-                        style={{ backgroundColor: 'rgba(248, 113, 113, 0.15)', color: '#f87171', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '6px', borderRadius: '8px', cursor: 'pointer' }}
-                        title="Hapus"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                  )}
+                </div>
+
+                {(questions[selectedEditorTab] || []).map((q, idx) => {
+                  const isQSelected = selectedQuestionIds.includes(q.id);
+                  return (
+                    <div key={q.id} style={{ backgroundColor: isQSelected ? 'rgba(220, 38, 38, 0.12)' : '#0f172a', padding: '12px 16px', borderRadius: '12px', border: isQSelected ? '1px solid #f87171' : '1px solid #334155', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', transition: 'all 0.15s' }}>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: 1 }}>
+                        <input
+                          type="checkbox"
+                          checked={isQSelected}
+                          onChange={() => toggleSelectQuestion(q.id)}
+                          style={{ marginTop: '4px', width: '16px', height: '16px', cursor: 'pointer', accentColor: '#dc2626' }}
+                          title="Pilih pertanyaan ini"
+                        />
+                        <div style={{ flex: 1 }}>
+                          <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(251, 191, 36, 0.1)', padding: '2px 8px', borderRadius: '6px', marginRight: '8px' }}>
+                            {q.category}
+                          </span>
+                          {q.requirePhoto && (
+                            <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#f87171', backgroundColor: 'rgba(220, 38, 38, 0.15)', padding: '2px 8px', borderRadius: '6px', marginRight: '8px' }}>
+                              Wajib Foto
+                            </span>
+                          )}
+                          <p style={{ margin: '6px 0 0 0', fontSize: '13px', fontWeight: 'bold', color: '#ffffff' }}>
+                            {idx + 1}. {q.text}
+                          </p>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <button onClick={() => handleMoveQuestion(idx, 'up')} style={{ backgroundColor: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', padding: '6px', borderRadius: '8px', cursor: 'pointer' }} title="Geser Atas"><ArrowUp size={14} /></button>
+                        <button onClick={() => handleMoveQuestion(idx, 'down')} style={{ backgroundColor: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', padding: '6px', borderRadius: '8px', cursor: 'pointer' }} title="Geser Bawah"><ArrowDown size={14} /></button>
+                        <button
+                          onClick={() => {
+                            setEditingQuestionId(q.id);
+                            setNewQText(q.text);
+                            setNewQCategory(q.category);
+                            setNewQRequirePhoto(q.requirePhoto);
+                          }}
+                          style={{ backgroundColor: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', border: '1px solid rgba(56, 189, 248, 0.3)', padding: '6px 10px', borderRadius: '8px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold' }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => handleDeleteQuestion(q.id)}
+                          style={{ backgroundColor: 'rgba(248, 113, 113, 0.15)', color: '#f87171', border: '1px solid rgba(248, 113, 113, 0.3)', padding: '6px', borderRadius: '8px', cursor: 'pointer' }}
+                          title="Hapus"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
             </div>
