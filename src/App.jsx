@@ -180,7 +180,6 @@ const DEFAULT_SOP_QUESTIONS = {
 };
 
 // Helper: Mendapatkan tanggal lokal (WIB / sesuai zona waktu perangkat) dalam format YYYY-MM-DD
-// Menghindari bug pergeseran tanggal pada dini hari (00:00 - 07:00 WIB) akibat UTC
 const getLocalYYYYMMDD = (dateObj = new Date()) => {
   const year = dateObj.getFullYear();
   const month = String(dateObj.getMonth() + 1).padStart(2, '0');
@@ -239,7 +238,38 @@ export default function App() {
   const [newPinInput, setNewPinInput] = useState('');
   const [currentDateKey, setCurrentDateKey] = useState(getLocalYYYYMMDD());
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  // State Filter Arsip & Hapus berdasarkan Periode (Dropdown rapi)
+  const [historyFilterMode, setHistoryFilterMode] = useState('all'); // 'all' | 'yesterday' | 'today' | 'weekly' | 'monthly' | 'yearly' | 'custom'
+  const [historyFilterDate, setHistoryFilterDate] = useState(getLocalYYYYMMDD());
+  const [historyFilterStartDate, setHistoryFilterStartDate] = useState(getLocalYYYYMMDD());
+  const [historyFilterEndDate, setHistoryFilterEndDate] = useState(getLocalYYYYMMDD());
+  const [historyFilterMonth, setHistoryFilterMonth] = useState(getLocalYYYYMMDD().slice(0, 7));
+  const [historyFilterYear, setHistoryFilterYear] = useState(String(new Date().getFullYear()));
+  const [showPeriodDropdown, setShowPeriodDropdown] = useState(false);
+  const [tempFilterMode, setTempFilterMode] = useState('all');
+  const [tempStartDate, setTempStartDate] = useState(getLocalYYYYMMDD());
+  const [tempEndDate, setTempEndDate] = useState(getLocalYYYYMMDD());
+  const [tempFilterMonth, setTempFilterMonth] = useState(getLocalYYYYMMDD().slice(0, 7));
+  const [tempFilterYear, setTempFilterYear] = useState(String(new Date().getFullYear()));
   const submitLockRef = useRef(false);
+
+  // Ref agar updateCloudMasterConfig tidak pernah mengalami stale closure
+  const masterStateRef = useRef({
+    questions,
+    formCategories,
+    currentMasterPin,
+    companyLogo,
+    companyBackground
+  });
+  useEffect(() => {
+    masterStateRef.current = {
+      questions,
+      formCategories,
+      currentMasterPin,
+      companyLogo,
+      companyBackground
+    };
+  }, [questions, formCategories, currentMasterPin, companyLogo, companyBackground]);
 
   // State Kalender Hasil Checklist Keseluruhan
   const [calendarMonth, setCalendarMonth] = useState(() => {
@@ -253,6 +283,11 @@ export default function App() {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(''), 3500);
   };
+
+  // Bersihkan pilihan checkbox saat filter atau tab arsip berubah agar tidak salah hapus
+  useEffect(() => {
+    setSelectedReportIds([]);
+  }, [historyTab, historyFilterMode, historyFilterDate, historyFilterStartDate, historyFilterEndDate, historyFilterMonth, historyFilterYear]);
 
   const handleOpenChecklistForm = (formKey) => {
     setChecklistData({});
@@ -384,11 +419,11 @@ export default function App() {
     if (!db) return;
     setIsSyncingCloud(true);
 
-    // Ambil 120 laporan terbaru secara langsung dari server (cukup untuk 1 bulan penuh pada kalender + rekap cepat)
+    // Ambil 300 laporan terbaru agar filter per bulan & kalender tetap lengkap
     const reportsQuery = query(
       collection(db, "wss_sop_reports"),
       orderBy("timestamp_raw", "desc"),
-      limit(120)
+      limit(300)
     );
 
     const unsubReports = onSnapshot(reportsQuery, (snapshot) => {
@@ -484,13 +519,22 @@ export default function App() {
   }, [currentDateKey]);
 
   const updateCloudMasterConfig = async (updatedQuestions, updatedCategories, updatedPin, updatedBranding = null) => {
-    const qToSave = updatedQuestions || questions;
-    const cToSave = updatedCategories || formCategories;
-    const pinToSave = updatedPin || currentMasterPin;
-    const logoToSave = updatedBranding && updatedBranding.logo !== undefined ? updatedBranding.logo : companyLogo;
-    const bgToSave = updatedBranding && updatedBranding.bg !== undefined ? updatedBranding.bg : companyBackground;
+    const latest = masterStateRef.current;
+    const qToSave = updatedQuestions || latest.questions;
+    const cToSave = updatedCategories || latest.formCategories;
+    const pinToSave = updatedPin || latest.currentMasterPin;
+    const logoToSave = updatedBranding && updatedBranding.logo !== undefined ? updatedBranding.logo : latest.companyLogo;
+    const bgToSave = updatedBranding && updatedBranding.bg !== undefined ? updatedBranding.bg : latest.companyBackground;
 
-    // Simpan cadangan instan di browser (LocalStorage) agar tidak pernah hilang
+    // Sinkronkan ref seketika untuk mencegah overwrite saat ada aksi beruntun
+    masterStateRef.current = {
+      questions: qToSave,
+      formCategories: cToSave,
+      currentMasterPin: pinToSave,
+      companyLogo: logoToSave,
+      companyBackground: bgToSave
+    };
+
     localStorage.setItem('wss_backup_questions', JSON.stringify(qToSave));
     localStorage.setItem('wss_backup_categories', JSON.stringify(cToSave));
 
@@ -544,7 +588,6 @@ export default function App() {
         ctx.clearRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        // Gunakan PNG untuk logo agar transparansi terjaga, JPEG untuk background agar ukuran kecil
         const dataUrl = type === 'logo' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.65);
 
         if (type === 'logo') {
@@ -710,12 +753,12 @@ export default function App() {
   };
 
   const handleDeleteReportFromCloud = (firestoreId) => {
-    if (!isAdminLoggedIn) return;
+    if (!isAdminLoggedIn || !firestoreId) return;
     setConfirmDialog({
       message: "Yakin ingin menghapus permanen laporan ini dari Cloud?",
       onConfirm: async () => {
         try {
-          if (db && firestoreId) {
+          if (db) {
             await deleteDoc(doc(db, "wss_sop_reports", firestoreId));
             setSelectedReportIds(prev => prev.filter(id => id !== firestoreId));
             showToast("Laporan berhasil dihapus!");
@@ -730,16 +773,17 @@ export default function App() {
   };
 
   const handleBulkDeleteReports = () => {
-    if (!isAdminLoggedIn || selectedReportIds.length === 0) return;
+    const validIds = selectedReportIds.filter(Boolean);
+    if (!isAdminLoggedIn || validIds.length === 0) return;
     setConfirmDialog({
-      message: `Yakin ingin menghapus permanen ${selectedReportIds.length} laporan yang dipilih dari Cloud?`,
+      message: `Yakin ingin menghapus permanen ${validIds.length} laporan yang dipilih dari Cloud?`,
       onConfirm: async () => {
         try {
           if (db) {
             await Promise.all(
-              selectedReportIds.map(id => deleteDoc(doc(db, "wss_sop_reports", id)))
+              validIds.map(id => deleteDoc(doc(db, "wss_sop_reports", id)))
             );
-            showToast(`${selectedReportIds.length} laporan berhasil dihapus sekaligus dari Cloud!`);
+            showToast(`${validIds.length} laporan berhasil dihapus sekaligus dari Cloud!`);
             setSelectedReportIds([]);
           }
         } catch (e) {
@@ -751,7 +795,52 @@ export default function App() {
     });
   };
 
+  // Helper: Label periode aktif untuk ditampilkan di tombol dropdown & tombol hapus
+  const getActivePeriodLabel = () => {
+    switch (historyFilterMode) {
+      case 'yesterday': return 'Kemarin';
+      case 'today': return 'Hari ini';
+      case 'weekly': return 'Minggu-an (7 Hari Terakhir)';
+      case 'monthly': return `Bulan-an (${historyFilterMonth})`;
+      case 'yearly': return `Tahun-an (${historyFilterYear})`;
+      case 'custom': return `${historyFilterStartDate} s/d ${historyFilterEndDate}`;
+      default: return 'Semua Periode';
+    }
+  };
+
+  // Hapus semua laporan yang sedang tampil sesuai filter periode (FOH / BOH aktif)
+  const handleDeleteFilteredReports = () => {
+    if (!isAdminLoggedIn) return;
+    const targetIds = displayedHistoryReports.map(r => r.firestore_id).filter(Boolean);
+    if (targetIds.length === 0) {
+      showToast("Tidak ada laporan pada filter ini untuk dihapus.", "error");
+      return;
+    }
+
+    const filterLabel = getActivePeriodLabel();
+
+    setConfirmDialog({
+      message: `Yakin ingin menghapus permanen ${targetIds.length} laporan (${historyTab.toUpperCase()}) pada periode ${filterLabel} dari Cloud?`,
+      onConfirm: async () => {
+        try {
+          if (db) {
+            await Promise.all(
+              targetIds.map(id => deleteDoc(doc(db, "wss_sop_reports", id)))
+            );
+            showToast(`${targetIds.length} laporan pada ${filterLabel} berhasil dihapus!`);
+            setSelectedReportIds([]);
+          }
+        } catch (e) {
+          console.error("Gagal hapus laporan terfilter:", e);
+          showToast("Sebagian atau seluruh laporan gagal dihapus.", "error");
+        }
+        setConfirmDialog(null);
+      }
+    });
+  };
+
   const toggleSelectReport = (firestoreId) => {
+    if (!firestoreId) return;
     setSelectedReportIds(prev =>
       prev.includes(firestoreId) ? prev.filter(id => id !== firestoreId) : [...prev, firestoreId]
     );
@@ -768,14 +857,58 @@ export default function App() {
   };
 
   // Ambil daftar tanggal unik dari riwayat laporan untuk dropdown pemulihan
-  const availableArchiveDates = [...new Set(historyReports.map(r => r.headers?.tanggal).filter(Boolean))].sort((a, b) => b.localeCompare(a));
+  const availableArchiveDates = [...new Set(historyReports.map(r => r.headers?.tanggal || r.dateStr).filter(Boolean))].sort((a, b) => b.localeCompare(a));
 
-  const handlePhotoCapture = (qId, e) => {
+  // Helper: Hitung signature / hash unik dari file gambar (untuk mencegah upload foto duplikat)
+  const computeFileHash = async (file) => {
+    try {
+      const buffer = await file.arrayBuffer();
+      if (window.crypto && window.crypto.subtle) {
+        const hashBuffer = await window.crypto.subtle.digest('SHA-256', buffer);
+        const hashArray = Array.from(new Uint8Array(hashBuffer));
+        return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+      // Fallback sederhana jika Web Crypto tidak tersedia
+      return `${file.name}_${file.size}_${file.lastModified}`;
+    } catch (e) {
+      return `${file.name}_${file.size}_${file.lastModified}`;
+    }
+  };
+
+  // Helper: Cek apakah hash/signature foto sudah pernah dipakai di laporan sebelumnya atau form saat ini
+  const isDuplicatePhoto = (fileHash, dataUrl) => {
+    // 1. Cek di form yang sedang diisi (seluruh pertanyaan)
+    const usedInCurrentForm = Object.values(checklistData).some(
+      item => (item?.photoHash && item.photoHash === fileHash) || (item?.photo && item.photo === dataUrl)
+    );
+    if (usedInCurrentForm) return true;
+
+    // 2. Cek di riwayat laporan Cloud yang sudah tersimpan
+    const usedInHistory = historyReports.some(rep =>
+      Object.values(rep.checklistData || {}).some(
+        item => (item?.photoHash && item.photoHash === fileHash) || (item?.photo && item.photo === dataUrl)
+      )
+    );
+    if (usedInHistory) return true;
+
+    // 3. Cek di penyimpanan lokal browser (cadangan jika arsip cloud sudah dihapus/terbatas)
+    try {
+      const localHashes = JSON.parse(localStorage.getItem('wss_uploaded_photo_hashes') || '[]');
+      if (localHashes.includes(fileHash)) return true;
+    } catch (e) {
+      console.warn(e);
+    }
+
+    return false;
+  };
+
+  const handlePhotoCapture = async (qId, e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // Reset input value agar file yang sama bisa dipilih ulang jika diperlukan
     e.target.value = '';
+
+    const fileHash = await computeFileHash(file);
 
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -783,7 +916,6 @@ export default function App() {
       img.src = event.target.result;
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        // Optimasi ukuran foto agar sinkronisasi upload & download 3x lebih cepat
         const MAX_WIDTH = 320;
         const MAX_HEIGHT = 320;
         let width = img.width;
@@ -798,15 +930,20 @@ export default function App() {
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
-        // Isi latar putih agar gambar PNG transparan tidak berubah hitam saat jadi JPEG
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
         const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.42);
+
+        if (isDuplicatePhoto(fileHash, compressedDataUrl)) {
+          showToast("Foto ini sudah pernah diupload sebelumnya! Harap gunakan foto bukti yang baru.", "error");
+          return;
+        }
+
         setChecklistData(prev => ({
           ...prev,
-          [qId]: { ...(prev[qId] || {}), photo: compressedDataUrl }
+          [qId]: { ...(prev[qId] || {}), photo: compressedDataUrl, photoHash: fileHash }
         }));
         showToast("Foto bukti berhasil dilampirkan!");
       };
@@ -848,7 +985,6 @@ export default function App() {
       const nowTs = Date.now();
       const formattedChecklist = {};
 
-      // Upload foto ke Firebase Storage secara paralel (jika tersedia) agar dokumen Firestore sangat ringan & instan
       await Promise.all(
         currentQList.map(async (q) => {
           const ans = checklistData[q.id] || { status: 'OK', note: '', photo: '' };
@@ -860,7 +996,6 @@ export default function App() {
               await uploadString(fileRef, finalPhotoUrl, 'data_url');
               finalPhotoUrl = await getDownloadURL(fileRef);
             } catch (uploadErr) {
-              // Fallback tetap simpan Base64 terkompresi jika Storage Rules belum dibuka
               console.warn("Storage fallback to inline compressed image:", uploadErr);
             }
           }
@@ -870,10 +1005,23 @@ export default function App() {
             category: q.category || 'General',
             status: ans.status,
             note: ans.note || '',
-            photo: finalPhotoUrl
+            photo: finalPhotoUrl,
+            photoHash: ans.photoHash || ''
           };
         })
       );
+
+      // Simpan hash foto yang baru saja diupload ke localStorage agar tidak bisa dipakai ulang
+      try {
+        const newHashes = Object.values(formattedChecklist).map(i => i.photoHash).filter(Boolean);
+        if (newHashes.length > 0) {
+          const existingHashes = JSON.parse(localStorage.getItem('wss_uploaded_photo_hashes') || '[]');
+          const merged = [...new Set([...existingHashes, ...newHashes])].slice(-500);
+          localStorage.setItem('wss_uploaded_photo_hashes', JSON.stringify(merged));
+        }
+      } catch (e) {
+        console.warn(e);
+      }
 
       const reportPayload = {
         formType: activeTab,
@@ -913,21 +1061,58 @@ export default function App() {
     }
   };
 
+  // Filter laporan berdasarkan periode untuk tab Arsip Cloud
+  const matchesHistoryFilter = (report) => {
+    const rDate = report.headers?.tanggal || report.dateStr || '';
+    if (!rDate) return false;
+
+    const today = getLocalYYYYMMDD();
+    if (historyFilterMode === 'today') {
+      return rDate === today;
+    }
+    if (historyFilterMode === 'yesterday') {
+      const y = new Date();
+      y.setDate(y.getDate() - 1);
+      return rDate === getLocalYYYYMMDD(y);
+    }
+    if (historyFilterMode === 'weekly') {
+      const w = new Date();
+      w.setDate(w.getDate() - 6);
+      const start = getLocalYYYYMMDD(w);
+      return rDate >= start && rDate <= today;
+    }
+    if (historyFilterMode === 'monthly') {
+      return rDate.startsWith(historyFilterMonth);
+    }
+    if (historyFilterMode === 'yearly') {
+      return rDate.startsWith(historyFilterYear);
+    }
+    if (historyFilterMode === 'custom') {
+      if (historyFilterStartDate && historyFilterEndDate) {
+        const start = historyFilterStartDate <= historyFilterEndDate ? historyFilterStartDate : historyFilterEndDate;
+        const end = historyFilterStartDate <= historyFilterEndDate ? historyFilterEndDate : historyFilterStartDate;
+        return rDate >= start && rDate <= end;
+      }
+      return true;
+    }
+    return true;
+  };
+
+  const fohHistoryReports = historyReports.filter(r => r.formType?.includes('lobi') && matchesHistoryFilter(r));
+  const bohHistoryReports = historyReports.filter(r => r.formType?.includes('kitchen') && matchesHistoryFilter(r));
+  const displayedHistoryReports = historyTab === 'foh' ? fohHistoryReports : bohHistoryReports;
+
   const todayDateStr = currentDateKey;
-  const todayReports = historyReports.filter(r => r.headers?.tanggal === todayDateStr);
+  const todayReports = historyReports.filter(r => (r.headers?.tanggal || r.dateStr) === todayDateStr);
   const totalReportsCount = historyReports.length;
   const fohCount = historyReports.filter(r => r.formType?.includes('lobi')).length;
   const bohCount = historyReports.filter(r => r.formType?.includes('kitchen')).length;
-
-  const fohHistoryReports = historyReports.filter(r => r.formType?.includes('lobi'));
-  const bohHistoryReports = historyReports.filter(r => r.formType?.includes('kitchen'));
-  const displayedHistoryReports = historyTab === 'foh' ? fohHistoryReports : bohHistoryReports;
 
   // Helper Data Kalender Bulanan
   const getCalendarDays = () => {
     const year = calendarMonth.getFullYear();
     const month = calendarMonth.getMonth();
-    const firstDayOfMonth = new Date(year, month, 1).getDay(); // 0 = Minggu
+    const firstDayOfMonth = new Date(year, month, 1).getDay();
     const daysInMonth = new Date(year, month + 1, 0).getDate();
     const cells = [];
 
@@ -937,7 +1122,7 @@ export default function App() {
     for (let day = 1; day <= daysInMonth; day++) {
       const dateObj = new Date(year, month, day);
       const dateStr = getLocalYYYYMMDD(dateObj);
-      const dayReports = historyReports.filter(r => r.headers?.tanggal === dateStr);
+      const dayReports = historyReports.filter(r => (r.headers?.tanggal || r.dateStr) === dateStr);
       const hasFohOpen = dayReports.some(r => r.formType === 'opening_lobi');
       const hasFohClose = dayReports.some(r => r.formType === 'closing_lobi');
       const hasBohOpen = dayReports.some(r => r.formType === 'opening_kitchen');
@@ -959,18 +1144,17 @@ export default function App() {
   };
 
   const calendarCells = getCalendarDays();
-  const selectedCalendarReports = historyReports.filter(r => r.headers?.tanggal === selectedCalendarDate);
+  const selectedCalendarReports = historyReports.filter(r => (r.headers?.tanggal || r.dateStr) === selectedCalendarDate);
 
-  // Analisis Tanggal yang Belum Diinput (3 hari terakhir) - Spesifik Opening/Closing
+  // Analisis Tanggal yang Belum Diinput (3 hari terakhir)
   const getMissingDaysSummary = () => {
     const missing = [];
-    
     for (let i = 1; i <= 3; i++) {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const dStr = getLocalYYYYMMDD(d);
       
-      const reportsOnDate = historyReports.filter(r => r.headers?.tanggal === dStr);
+      const reportsOnDate = historyReports.filter(r => (r.headers?.tanggal || r.dateStr) === dStr);
       const hasFohOpen = reportsOnDate.some(r => r.formType === 'opening_lobi');
       const hasFohClose = reportsOnDate.some(r => r.formType === 'closing_lobi');
       const hasBohOpen = reportsOnDate.some(r => r.formType === 'opening_kitchen');
@@ -995,7 +1179,7 @@ export default function App() {
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#0f172a', color: '#f8fafc', fontFamily: 'Inter, system-ui, sans-serif', paddingBottom: '60px', position: 'relative' }}>
       
-      {/* BACKGROUND WATERMARK LOGO PERUSAHAAN (Jika diatur oleh Admin) */}
+      {/* BACKGROUND WATERMARK LOGO PERUSAHAAN */}
       {companyBackground && (
         <div
           style={{
@@ -1106,7 +1290,6 @@ export default function App() {
         {activeTab === 'dashboard' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             
-            {/* 1. BARIS TANGGAL & INFORMASI HARI INI */}
             <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '14px 20px', borderRadius: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 <Calendar size={18} style={{ color: '#fbbf24' }} />
@@ -1117,7 +1300,7 @@ export default function App() {
               </span>
             </div>
 
-            {/* 2. DAFTAR KEHADIRAN KARYAWAN (DIPINDAHKAN KE ATAS AGAR MUDAH DIAKSES) */}
+            {/* DAFTAR KEHADIRAN KARYAWAN */}
             <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '18px', boxShadow: '0 8px 24px rgba(0,0,0,0.25)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #334155', paddingBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
                 <div>
@@ -1184,7 +1367,7 @@ export default function App() {
                       />
                     </div>
                     <span style={{ fontSize: '11px', color: '#94a3b8', maxWidth: '380px', lineHeight: '1.5' }}>
-                      * Isi jumlah karyawan masuk & daftar yang tidak hadir di bawah, lalu klik tombol simpan untuk membuka akses checklist FOH.
+                      - Isi jumlah karyawan masuk & daftar yang tidak hadir di bawah, lalu klik tombol simpan untuk membuka akses checklist FOH.
                     </span>
                   </div>
 
@@ -1276,7 +1459,7 @@ export default function App() {
               )}
             </div>
 
-            {/* 3. BANNER AKSES CEPAT FORM FOH & BOH */}
+            {/* BANNER AKSES CEPAT */}
             <div style={{ background: 'linear-gradient(135deg, #7f1d1d, #0f172a, #78350f)', padding: '24px 28px', borderRadius: '20px', border: '1px solid rgba(220, 38, 38, 0.4)', boxShadow: '0 10px 30px rgba(0,0,0,0.3)', position: 'relative', overflow: 'hidden' }}>
               {(companyBackground || companyLogo) && (
                 <div
@@ -1322,10 +1505,8 @@ export default function App() {
               </div>
             </div>
 
-            {/* 4. RINGKASAN LAPORAN HARI INI & PERINGATAN KETERLAMBATAN (GRID 2 KOLOM RAPI) */}
+            {/* RINGKASAN LAPORAN HARI INI & PERINGATAN */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px', alignItems: 'start' }}>
-              
-              {/* KOLOM KIRI: RINGKASAN LAPORAN HARI INI */}
               <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '22px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
                 <h3 style={{ fontSize: '13px', fontWeight: 900, textTransform: 'uppercase', color: '#cbd5e1', margin: 0, display: 'flex', alignItems: 'center', gap: '8px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
                   <Calendar size={16} style={{ color: '#34d399' }} /> Laporan Masuk Hari Ini ({todayDateStr})
@@ -1345,7 +1526,7 @@ export default function App() {
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     {todayReports.map((rep, idx) => (
-                      <div key={idx} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '12px 16px', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', fontSize: '12px' }}>
+                      <div key={rep.firestore_id || idx} style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '12px 16px', borderRadius: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', fontSize: '12px' }}>
                         <div>
                           <strong style={{ color: '#ffffff', display: 'block', marginBottom: '2px', fontSize: '13px' }}>{rep.formTitle}</strong>
                           <span style={{ color: '#94a3b8', fontSize: '11px' }}>PIC: <strong style={{ color: '#cbd5e1' }}>{rep.headers?.diisiOleh}</strong></span>
@@ -1367,7 +1548,6 @@ export default function App() {
                 )}
               </div>
 
-              {/* KOLOM KANAN: REKAP KETERLAMBATAN 3 HARI TERAKHIR */}
               <div style={{ backgroundColor: '#1e293b', border: missingDays.length > 0 ? '1px solid #b91c1c' : '1px solid #334155', borderRadius: '20px', padding: '22px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
                   <AlertTriangle size={18} style={{ color: missingDays.length > 0 ? '#f87171' : '#34d399' }} />
@@ -1398,10 +1578,9 @@ export default function App() {
                   </div>
                 )}
               </div>
-
             </div>
 
-            {/* 5. STATISTIK RINGKAS CLOUD */}
+            {/* STATISTIK RINGKAS */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px' }}>
               <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '18px 20px', borderRadius: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div>
@@ -1434,7 +1613,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* 6. KALENDER HASIL CHECKLIST KESELURUHAN */}
+            {/* KALENDER HASIL CHECKLIST */}
             <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', borderBottom: '1px solid #334155', paddingBottom: '14px' }}>
                 <div>
@@ -1444,13 +1623,11 @@ export default function App() {
                   </h3>
                 </div>
 
-                {/* Navigasi Bulan */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', backgroundColor: '#0f172a', padding: '6px 10px', borderRadius: '12px', border: '1px solid #334155' }}>
                   <button
                     type="button"
                     onClick={() => setCalendarMonth(new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() - 1, 1))}
                     style={{ backgroundColor: '#1e293b', color: '#f8fafc', border: '1px solid #475569', borderRadius: '8px', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
-                    title="Bulan Sebelumnya"
                   >
                     <ChevronLeft size={16} />
                   </button>
@@ -1461,14 +1638,12 @@ export default function App() {
                     type="button"
                     onClick={() => setCalendarMonth(new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 1))}
                     style={{ backgroundColor: '#1e293b', color: '#f8fafc', border: '1px solid #475569', borderRadius: '8px', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
-                    title="Bulan Berikutnya"
                   >
                     <ChevronRight size={16} />
                   </button>
                 </div>
               </div>
 
-              {/* Legenda Status */}
               <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', fontSize: '11px', color: '#cbd5e1' }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#10b981', display: 'inline-block' }} /> Lengkap (4/4 Shift)
@@ -1481,7 +1656,6 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Grid Kalender */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '6px' }}>
                 {['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'].map((dayName, i) => (
                   <div key={dayName} style={{ textAlign: 'center', fontSize: '11px', fontWeight: 900, color: i === 0 ? '#f87171' : '#94a3b8', padding: '6px 0' }}>
@@ -1532,7 +1706,6 @@ export default function App() {
                         justifyContent: 'space-between',
                         alignItems: 'center',
                         cursor: 'pointer',
-                        position: 'relative',
                         boxShadow: isSelected ? '0 0 0 2px rgba(56, 189, 248, 0.3)' : 'none'
                       }}
                     >
@@ -1546,19 +1719,17 @@ export default function App() {
                         </span>
                       )}
 
-                      {/* Titik indikator per shift (FOH Open, FOH Close, BOH Open, BOH Close) */}
                       <div style={{ display: 'flex', gap: '3px' }}>
-                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasFohOpen ? '#34d399' : '#334155' }} title="FOH Opening" />
-                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasFohClose ? '#34d399' : '#334155' }} title="FOH Closing" />
-                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasBohOpen ? '#34d399' : '#334155' }} title="BOH Opening" />
-                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasBohClose ? '#34d399' : '#334155' }} title="BOH Closing" />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasFohOpen ? '#34d399' : '#334155' }} />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasFohClose ? '#34d399' : '#334155' }} />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasBohOpen ? '#34d399' : '#334155' }} />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: cell.hasBohClose ? '#34d399' : '#334155' }} />
                       </div>
                     </button>
                   );
                 })}
               </div>
 
-              {/* Detail Laporan Pada Tanggal Kalender Terpilih */}
               <div style={{ backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: '16px', padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                   <strong style={{ fontSize: '13px', color: '#38bdf8' }}>
@@ -1618,7 +1789,7 @@ export default function App() {
                 { key: 'opening_lobi', title: 'Opening FOH (Lobi & Bar)', desc: 'Pemeriksaan kesiapan area publik sebelum operasional buka', icon: <Building2 style={{ color: '#fbbf24' }} size={24} /> },
                 { key: 'closing_lobi', title: 'Closing FOH (Lobi & Bar)', desc: 'Pemberkasan malam, kasir & pengamanan area publik', icon: <Building2 style={{ color: '#f97316' }} size={24} /> }
               ].map(item => {
-                const isSubmitted = historyReports.some(r => r.formType === item.key && r.headers?.tanggal === todayDateStr);
+                const isSubmitted = historyReports.some(r => r.formType === item.key && (r.headers?.tanggal || r.dateStr) === todayDateStr);
                 return (
                   <div 
                     key={item.key}
@@ -1674,7 +1845,7 @@ export default function App() {
                 { key: 'opening_kitchen', title: 'Opening Kitchen (BOH)', desc: 'Pemeriksaan kesiapan dapur, kebersihan & suhu kulkas', icon: <UtensilsCrossed style={{ color: '#f87171' }} size={24} /> },
                 { key: 'closing_kitchen', title: 'Closing Kitchen (BOH)', desc: 'Pembersihan dapur malam, pencatatan waste & pengamanan gas', icon: <UtensilsCrossed style={{ color: '#fb7185' }} size={24} /> }
               ].map(item => {
-                const isSubmitted = historyReports.some(r => r.formType === item.key && r.headers?.tanggal === todayDateStr);
+                const isSubmitted = historyReports.some(r => r.formType === item.key && (r.headers?.tanggal || r.dateStr) === todayDateStr);
                 return (
                   <div 
                     key={item.key}
@@ -1881,6 +2052,178 @@ export default function App() {
             </h2>
             <p style={{ fontSize: '12px', color: '#94a3b8', margin: 0 }}>Semua laporan dari seluruh perangkat tersimpan secara real-time di server cloud.</p>
 
+            {/* Filter Periode (Dropdown Rapi) */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', position: 'relative' }}>
+              <div style={{ position: 'relative', display: 'inline-block' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTempFilterMode(historyFilterMode);
+                    setTempStartDate(historyFilterStartDate);
+                    setTempEndDate(historyFilterEndDate);
+                    setTempFilterMonth(historyFilterMonth);
+                    setTempFilterYear(historyFilterYear);
+                    setShowPeriodDropdown(prev => !prev);
+                  }}
+                  style={{
+                    backgroundColor: '#0f172a',
+                    color: '#ffffff',
+                    border: showPeriodDropdown ? '1.5px solid #f97316' : '1px solid #475569',
+                    padding: '10px 16px',
+                    borderRadius: '12px',
+                    fontSize: '13px',
+                    fontWeight: 'bold',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    minWidth: '230px',
+                    justifyContent: 'space-between',
+                    boxShadow: showPeriodDropdown ? '0 0 0 3px rgba(249, 115, 22, 0.2)' : 'none'
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Calendar size={16} style={{ color: '#f97316' }} />
+                    {historyFilterMode === 'all' ? 'Pilih periode' : getActivePeriodLabel()}
+                  </span>
+                  <span style={{ fontSize: '11px', color: '#94a3b8' }}>{showPeriodDropdown ? '▲' : '▼'}</span>
+                </button>
+
+                {showPeriodDropdown && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      top: 'calc(100% + 8px)',
+                      left: 0,
+                      zIndex: 50,
+                      width: '300px',
+                      backgroundColor: '#1e293b',
+                      border: '1px solid #475569',
+                      borderRadius: '16px',
+                      padding: '16px',
+                      boxShadow: '0 20px 40px rgba(0, 0, 0, 0.6)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '12px'
+                    }}
+                  >
+                    <label style={{ fontSize: '12px', fontWeight: 900, color: '#f8fafc' }}>Periode</label>
+
+                    <select
+                      value={tempFilterMode}
+                      onChange={(e) => setTempFilterMode(e.target.value)}
+                      style={{
+                        width: '100%',
+                        backgroundColor: '#0f172a',
+                        color: '#ffffff',
+                        border: '1.5px solid #f97316',
+                        borderRadius: '10px',
+                        padding: '10px 12px',
+                        fontSize: '13px',
+                        fontWeight: 'bold',
+                        outline: 'none',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <option value="all">Semua periode</option>
+                      <option value="yesterday">Kemarin</option>
+                      <option value="today">Hari ini</option>
+                      <option value="weekly">Minggu-an</option>
+                      <option value="monthly">Bulan-an</option>
+                      <option value="yearly">Tahun-an</option>
+                      <option value="custom">Kustom</option>
+                    </select>
+
+                    {tempFilterMode === 'monthly' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>Pilih Bulan:</span>
+                        <input
+                          type="month"
+                          value={tempFilterMonth}
+                          onChange={(e) => setTempFilterMonth(e.target.value)}
+                          style={{ width: '100%', backgroundColor: '#0f172a', color: '#fff', border: '1px solid #475569', borderRadius: '10px', padding: '8px 10px', fontSize: '12px', outline: 'none' }}
+                        />
+                      </div>
+                    )}
+
+                    {tempFilterMode === 'yearly' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>Pilih Tahun:</span>
+                        <input
+                          type="number"
+                          min="2020"
+                          max="2099"
+                          value={tempFilterYear}
+                          onChange={(e) => setTempFilterYear(e.target.value)}
+                          style={{ width: '100%', backgroundColor: '#0f172a', color: '#fff', border: '1px solid #475569', borderRadius: '10px', padding: '8px 10px', fontSize: '12px', outline: 'none' }}
+                        />
+                      </div>
+                    )}
+
+                    {tempFilterMode === 'custom' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        <div>
+                          <span style={{ fontSize: '11px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>Dari Tanggal:</span>
+                          <input
+                            type="date"
+                            value={tempStartDate}
+                            onChange={(e) => setTempStartDate(e.target.value)}
+                            style={{ width: '100%', backgroundColor: '#0f172a', color: '#fff', border: '1px solid #475569', borderRadius: '10px', padding: '8px 10px', fontSize: '12px', outline: 'none' }}
+                          />
+                        </div>
+                        <div>
+                          <span style={{ fontSize: '11px', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>Sampai Tanggal:</span>
+                          <input
+                            type="date"
+                            value={tempEndDate}
+                            onChange={(e) => setTempEndDate(e.target.value)}
+                            style={{ width: '100%', backgroundColor: '#0f172a', color: '#fff', border: '1px solid #475569', borderRadius: '10px', padding: '8px 10px', fontSize: '12px', outline: 'none' }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistoryFilterMode(tempFilterMode);
+                        setHistoryFilterStartDate(tempStartDate);
+                        setHistoryFilterEndDate(tempEndDate);
+                        setHistoryFilterMonth(tempFilterMonth);
+                        setHistoryFilterYear(tempFilterYear);
+                        setShowPeriodDropdown(false);
+                      }}
+                      style={{
+                        width: '100%',
+                        backgroundColor: '#ea580c',
+                        color: '#ffffff',
+                        border: 'none',
+                        padding: '11px',
+                        borderRadius: '12px',
+                        fontSize: '13px',
+                        fontWeight: 900,
+                        cursor: 'pointer',
+                        marginTop: '4px',
+                        boxShadow: '0 4px 12px rgba(234, 88, 12, 0.35)'
+                      }}
+                    >
+                      Terapkan Filter
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {isAdminLoggedIn && displayedHistoryReports.length > 0 && historyFilterMode !== 'all' && (
+                <button
+                  type="button"
+                  onClick={handleDeleteFilteredReports}
+                  style={{ backgroundColor: 'rgba(220, 38, 38, 0.2)', color: '#fca5a5', border: '1px solid rgba(248, 113, 113, 0.45)', padding: '9px 14px', borderRadius: '12px', fontSize: '12px', fontWeight: 900, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <Trash2 size={14} /> Hapus Semua di {getActivePeriodLabel()} ({displayedHistoryReports.length})
+                </button>
+              )}
+            </div>
+
             {/* Sub Tabs FOH / BOH untuk Arsip */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', borderBottom: '1px solid #334155', paddingBottom: '12px' }}>
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -1924,7 +2267,7 @@ export default function App() {
 
             {displayedHistoryReports.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '40px 0', color: '#64748b', fontSize: '12px', fontStyle: 'italic', backgroundColor: '#0f172a', borderRadius: '14px', border: '1px dashed #334155' }}>
-                Belum ada laporan {historyTab === 'foh' ? 'FOH (Lobi & Bar)' : 'BOH (Kitchen)'} tersimpan di database cloud.
+                Tidak ada laporan {historyTab === 'foh' ? 'FOH (Lobi & Bar)' : 'BOH (Kitchen)'} pada filter ini.
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -1947,7 +2290,7 @@ export default function App() {
                             <span style={{ fontSize: '11px', fontWeight: 900, color: '#fca5a5', backgroundColor: 'rgba(220, 38, 38, 0.2)', padding: '3px 10px', borderRadius: '10px', border: '1px solid rgba(220, 38, 38, 0.3)' }}>
                               {rep.formTitle}
                             </span>
-                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>{rep.timestamp_readable}</span>
+                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>{rep.headers?.tanggal || rep.dateStr} • {rep.timestamp_readable}</span>
                             {rep.isPendingSync ? (
                               <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#fbbf24', backgroundColor: 'rgba(245, 158, 11, 0.15)', padding: '2px 8px', borderRadius: '8px' }}>⏳ Menunggu Sinyal Sync</span>
                             ) : (
@@ -2038,7 +2381,6 @@ export default function App() {
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '16px' }}>
-                {/* KARTU LOGO HEADER */}
                 <div style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '16px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                     <div style={{ width: '54px', height: '54px', borderRadius: '12px', backgroundColor: '#ffffff', border: '1px solid #475569', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', padding: '4px', flexShrink: 0 }}>
@@ -2070,7 +2412,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* KARTU BACKGROUND WATERMARK */}
                 <div style={{ backgroundColor: '#0f172a', border: '1px solid #334155', padding: '16px', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                     <div style={{ width: '54px', height: '54px', borderRadius: '12px', backgroundColor: '#1e293b', border: '1px solid #475569', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
@@ -2132,8 +2473,6 @@ export default function App() {
 
             {/* EDITOR LENGKAP PERTANYAAN & KATEGORI */}
             <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', padding: '24px', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              
-              {/* Pilih Form SOP yang ingin diedit */}
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', borderBottom: '1px solid #334155', paddingBottom: '16px' }}>
                 {[
                   { id: 'opening_lobi', label: 'Opening FOH (Lobi & Bar)' },
@@ -2167,7 +2506,6 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Form Tambah / Edit Pertanyaan */}
               <form onSubmit={handleSaveQuestion} style={{ backgroundColor: '#0f172a', padding: '18px', borderRadius: '16px', border: '1px solid #334155', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <h4 style={{ margin: 0, fontSize: '13px', fontWeight: 'bold', color: '#fbbf24' }}>
                   {editingQuestionId ? '✏️ Edit Pertanyaan SOP' : '➕ Tambah Pertanyaan Baru'}
@@ -2191,7 +2529,6 @@ export default function App() {
                   </select>
                 </div>
 
-                {/* Tambah Kategori Area Baru */}
                 <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                   <input
                     type="text"
@@ -2238,7 +2575,6 @@ export default function App() {
                 </div>
               </form>
 
-              {/* Daftar Pertanyaan Aktif */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '4px' }}>
                   <h4 style={{ margin: 0, fontSize: '13px', fontWeight: 'bold', color: '#cbd5e1' }}>
@@ -2361,7 +2697,6 @@ export default function App() {
               </div>
             )}
 
-            {/* DAFTAR HASIL CHECKLIST YANG SUDAH DIINPUT */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <strong style={{ fontSize: '13px', color: '#ffffff', borderBottom: '1px solid #334155', paddingBottom: '8px' }}>
                 Hasil Pemeriksaan Checklist ({Object.keys(selectedReport.checklistData || {}).length} Item):
@@ -2466,7 +2801,7 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL KONFIRMASI KUSTOM (Pengganti window.confirm) */}
+      {/* MODAL KONFIRMASI KUSTOM */}
       {confirmDialog && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 1200, backgroundColor: 'rgba(15, 23, 42, 0.85)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
           <div style={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: '24px', maxWidth: '360px', width: '100%', padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.7)' }}>
